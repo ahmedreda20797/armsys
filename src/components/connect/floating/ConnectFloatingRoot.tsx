@@ -32,6 +32,7 @@ import { overlayMotionStyle, CONNECT_PANEL_ORIGIN } from './connect-animations';
 import { ConnectPanel } from './ConnectPanel';
 import { ConversationWindow } from './ConversationWindow';
 import { NewConversationDialog } from '@/components/connect/NewConversationDialog';
+import { UserProfileDialog } from '@/components/profile/UserProfileDialog';
 
 export function ConnectFloatingRoot() {
   const { user } = useAuth();
@@ -54,6 +55,9 @@ export function ConnectFloatingRoot() {
   const closeConversation = useConnectFloatingStore((s) => s.closeConversation);
   const minimizeConversation = useConnectFloatingStore((s) => s.minimizeConversation);
   const setDraft = useConnectFloatingStore((s) => s.setDraft);
+  const profileUserId = useConnectFloatingStore((s) => s.profileUserId);
+  const openProfile = useConnectFloatingStore((s) => s.openProfile);
+  const closeProfile = useConnectFloatingStore((s) => s.closeProfile);
   const clearDraft = useConnectFloatingStore((s) => s.clearDraft);
 
   const reducedMotion = useReducedMotion() ?? false;
@@ -247,6 +251,7 @@ export function ConnectFloatingRoot() {
           pendingAccountId={openDirect.pendingUserId}
           onSelectConversation={handleSelectConversation}
           onPickAccount={handlePickAccount}
+          onOpenProfile={openProfile}
           onClose={closePanel}
           onNewGroup={() => setGroupDialogOpen(true)}
         />
@@ -276,9 +281,19 @@ export function ConnectFloatingRoot() {
             onClearDraft={() => clearDraft(activeConversationId)}
             onMinimize={() => minimizeConversation()}
             onClose={closeConversation}
+            onOpenProfile={openProfile}
           />
         </div>
       )}
+
+      {/* ── §USER-PROFILES — the ONE profile overlay (portaled). Opening
+          it never unmounts the panel/window, so the current
+          conversation, draft and scroll all survive. ── */}
+      <UserProfileDialog
+        userId={profileUserId}
+        open={Boolean(profileUserId)}
+        onOpenChange={(v) => { if (!v) closeProfile(); }}
+      />
 
       {/* ── Group/department creation keeps its existing dialog workflow ── */}
       <NewConversationDialog

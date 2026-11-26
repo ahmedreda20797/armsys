@@ -35,6 +35,12 @@ interface ConnectFloatingState {
   pendingJumpMessageId: string | null;
   /** Per-conversation unsent composer drafts (conversationId → text). */
   drafts: Record<string, string>;
+  /** §USER-PROFILES — the profile overlay target (ONE dialog instance
+   *  at the floating root; opening it never unmounts the conversation
+   *  window, so drafts/scroll/polling all survive). */
+  profileUserId: string | null;
+  openProfile: (userId: string) => void;
+  closeProfile: () => void;
   /** Launcher→panel opening; true from click until the panel closes. */
   openPanel: () => void;
   closePanel: () => void;
@@ -58,6 +64,10 @@ export const useConnectFloatingStore = create<ConnectFloatingState>((set, get) =
   windowOpen: false,
   pendingJumpMessageId: null,
   drafts: {},
+  profileUserId: null,
+
+  openProfile: (userId) => set({ profileUserId: userId }),
+  closeProfile: () => set({ profileUserId: null }),
 
   openPanel: () => set({ panelOpen: true }),
   closePanel: () => set({ panelOpen: false }),
@@ -81,7 +91,7 @@ export const useConnectFloatingStore = create<ConnectFloatingState>((set, get) =
     }
   },
 
-  reset: () => set({ panelOpen: false, activeConversationId: null, windowOpen: false, drafts: {}, pendingJumpMessageId: null }),
+  reset: () => set({ panelOpen: false, activeConversationId: null, windowOpen: false, drafts: {}, pendingJumpMessageId: null, profileUserId: null }),
 
   setDraft: (conversationId, text) => set((state) => ({
     drafts: { ...state.drafts, [conversationId]: text },

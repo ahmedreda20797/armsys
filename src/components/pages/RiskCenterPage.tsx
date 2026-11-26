@@ -24,6 +24,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { PageIdentity } from '@/components/shared/PageIdentity';
+import { RiskEmployeeIntelligence } from '@/components/shared/RiskEmployeeIntelligence';
 import { toast } from 'sonner';
 import { authFetch } from '@/lib/api-fetch';
 import { useQueryClient } from '@tanstack/react-query';
@@ -901,6 +902,26 @@ export default function RiskCenterPage() {
                     </div>
                   </CardContent>
                 </Card>
+
+                {/* ═══ Phase 3 §6.3/§6.4 — 6-month canonical trend with
+                    monitoring-coverage disclosure + on-demand source
+                    traceability (the records behind every factor). ═══ */}
+                <RiskEmployeeIntelligence
+                  employeeId={selectedEmployee.employeeId}
+                  month={month || null}
+                  employee={{
+                    employeeId: selectedEmployee.employeeId,
+                    employeeName: selectedEmployee.employeeName,
+                    department: selectedEmployee.department,
+                    position: selectedEmployee.position,
+                    riskScore: selectedEmployee.riskScore,
+                    riskLevel: selectedEmployee.riskLevel,
+                    breakdown: selectedEmployee.breakdown,
+                    openCases: selectedEmployee.openCases,
+                    lastActivity: selectedEmployee.lastActivity,
+                    recommendations: selectedEmployee.recommendations,
+                  }}
+                />
 
                 {/* Recommendations */}
                 {selectedEmployee.recommendations.length > 0 && (

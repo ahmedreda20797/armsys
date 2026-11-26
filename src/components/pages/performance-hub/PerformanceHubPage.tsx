@@ -20,8 +20,8 @@
 //    • Print routes through the shared print model host.
 // ══════════════════════════════════════════════════════════════
 
-import { useCallback, useMemo } from 'react';
-import { AlertOctagon, CalendarDays, Printer, Search, ShieldX, Target } from 'lucide-react';
+import { useCallback, useMemo, useState } from 'react';
+import { AlertOctagon, CalendarDays, History, Printer, Search, ShieldX, Target } from 'lucide-react';
 import { openPrintReport } from '@/components/print/print-report-store';
 import { PageIdentity } from '@/components/shared/PageIdentity';
 import { Card, CardContent } from '@/components/ui/card';
@@ -34,6 +34,7 @@ import {
 import { EmployeeSearchInput } from '@/components/shared/EmployeeSearchInput';
 import { useEmployees } from '@/hooks/use-queries';
 import { useMonthSnapshots, usePerformanceHub } from '@/hooks/use-kpi-queries';
+import { EmployeeHistoryDialog } from './EmployeeHistoryDialog';
 import { usePageState } from '@/hooks/use-page-state';
 import { useLanguage } from '@/lib/i18n/language-context';
 import { T } from '@/lib/i18n/T';
@@ -83,6 +84,11 @@ export type OpenSource = (page: string, highlightId: string | null, navParams: R
 // ─── Hub body ────────────────────────────────────────────────
 function HubBody() {
   const { locale } = useLanguage();
+  // WS E — full-history entry: the /api/employee-history dataset is
+  // server-gated by employee360:view + scope, so the entry only
+  // renders for viewers holding that page (fail-closed parity).
+  const { canView: canSeeHistory } = usePermissions('employee360');
+  const [historyOpen, setHistoryOpen] = useState(false);
   // Deep-link seeds (§nav-params): an entry point (Employee 360, Risk
   // Center, KPI Reports, Employees, Smart Report) navigates with the
   // employee (+ optional month); the explicit seed wins over the
@@ -151,16 +157,30 @@ function HubBody() {
         iconClassName="bg-brand-500/15 border-brand-500/30 text-brand-400"
         className="flex-wrap items-start no-print"
         actions={
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handlePrint}
-            disabled={!dataset}
-            className="border-slate-700/50 text-slate-300 hover:bg-slate-800/60"
-          >
-            <Printer className="h-4 w-4 ml-1.5" />
-            <T>طباعة</T>
-          </Button>
+          <div className="flex items-center gap-2">
+            {canSeeHistory && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setHistoryOpen(true)}
+                disabled={!employeeId}
+                className="border-brand-500/30 text-brand-300 hover:bg-brand-500/10"
+              >
+                <History className="h-4 w-4 ml-1.5" />
+                <T>التاريخ الكامل</T>
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handlePrint}
+              disabled={!dataset}
+              className="border-slate-700/50 text-slate-300 hover:bg-slate-800/60"
+            >
+              <Printer className="h-4 w-4 ml-1.5" />
+              <T>طباعة</T>
+            </Button>
+          </div>
         }
       />
 
@@ -289,6 +309,13 @@ function HubBody() {
           </p>
         </div>
       )}
+
+      {/* ── WS E — full-history dialog (§4, deterministic) ── */}
+      <EmployeeHistoryDialog
+        open={historyOpen}
+        onOpenChange={setHistoryOpen}
+        employeeId={employeeId || null}
+      />
     </div>
   );
 }

@@ -436,6 +436,14 @@ export function presentSystemOrVerbatim(key: string, locale: PresentationLocale)
  * with '-'. Longer machine tokens (>= 20 chars, no spaces) are treated
  * as record-id-like too. Business codes (employee numbers, CAPA refs,
  * phone numbers) never match this shape.
+ *
+ * §DYNAMIC-LABELS (remediation): master-data KEY-shaped tokens are
+ * NEVER record ids — a snake_case vocabulary key
+ * (`response_delay_policy`, 25 chars) matches the old generic-token
+ * rule and collapsed to «سجل بدون اسم». Generated ids never contain a
+ * mid-token separator: Firebase push IDs ALWAYS start with '-', and
+ * cuid2 (`createId`) is pure alnum. So a lowercase key-pattern token
+ * carrying an inner `_`/`-` passes through as a resolvable value.
  */
 export function isRecordIdLike(value: unknown): boolean {
   if (typeof value !== 'string') return false;
@@ -444,8 +452,13 @@ export function isRecordIdLike(value: unknown): boolean {
   if (/\s/.test(v)) return false;
   // Firebase push-ID canonical shape.
   if (/^-[A-Za-z0-9]{19}$/.test(v)) return true;
-  // Generic machine token: long single token of id charset.
-  if (/^[A-Za-z0-9_-]+$/.test(v) && v.length >= 20) return true;
+  // Generic machine token: long single token of id charset…
+  if (/^[A-Za-z0-9_-]+$/.test(v) && v.length >= 20) {
+    // …unless it is master-data KEY-shaped (snake/dash-separated
+    // lowercase vocabulary key) — a resolvable category, not an id.
+    if (/^[a-z0-9]+(?:[_-][a-z0-9]+)+$/.test(v)) return false;
+    return true;
+  }
   return false;
 }
 

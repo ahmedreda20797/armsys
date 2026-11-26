@@ -284,6 +284,20 @@ export const APP_PAGES: PageConfig[] = [
   // requireAuth and can only ever return the CALLER's own data), so
   // the router admits it like 'home' without a permission entry.
   { id: 'profile', title: 'الملف الشخصي', description: 'بيانات حسابك وصورتك الشخصية وفريقك', titleEn: 'My Profile', descriptionEn: 'Your account, photo, and team', icon: 'UserCircle', permissionKey: 'profile', availableActions: [], groupId: 'settings', overlayOnly: true },
+  // ── §USER-PROFILES — viewing OTHER users' profiles (permission-based
+  //    directory surface; self profile stays the un-gated 'profile'
+  //    page above). Section vocabulary (PAGE_SECTIONS.userProfiles)
+  //    implements the field-visibility matrix server-side: identity /
+  //    professional / contact / additional / restricted. The 'update'
+  //    ACTION is the "edit another user's profile" authority
+  //    (profiles.edit.any) — 'read' level alone never grants edits.
+  //    overlayOnly: opened as an overlay from Connect (conversation
+  //    headers, member lists, account search) — never a sidebar
+  //    destination. Safe default: no preset grants it except the
+  //    explicitly configured staff roles below (see their entries) and
+  //    the admin bypass; delegation happens through the Permission
+  //    Manager like every other page.
+  { id: 'userProfiles', title: 'ملفات المستخدمين', description: 'عرض ملفات مستخدمي النظام وفق الصلاحيات ومن تواصل ودليل الحسابات', titleEn: 'User Profiles', descriptionEn: 'Permission-based viewing of system user profiles — from Connect and the account directory', icon: 'IdCard', permissionKey: 'userProfiles', availableActions: ['update'], groupId: 'settings', overlayOnly: true },
   // ── Organization & Positions (Milestone 10) ──
   // SAFE DEFAULT: only the computed ADMIN preset grants this page.
   // Every other preset explicitly denies it below — a newly introduced
@@ -374,6 +388,15 @@ export const HR_PERMISSIONS: PermissionsMap = {
   // Organization (Milestone 10) — admin-only by default (safe default)
   organization: 'none',
   settings: 'read',
+  // §USER-PROFILES — HR administers the whole workforce (employees
+  // edit+all on this same preset), so profile viewing covers every
+  // section INCLUDING the restricted employment block and the phone
+  // number. No 'update' grant: profile EDITING of others stays
+  // admin-only by default.
+  userProfiles: {
+    level: 'read',
+    sections: { identity: 'read', professional: 'read', contact: 'read', phone: 'read', additional: 'read', restricted: 'read' },
+  },
 };
 
 export const MANAGER_PERMISSIONS: PermissionsMap = {
@@ -429,6 +452,16 @@ export const MANAGER_PERMISSIONS: PermissionsMap = {
   // Organization (Milestone 10) — admin-only by default (safe default)
   organization: 'none',
   settings: 'read',
+  // §USER-PROFILES — managers see their people's identity +
+  // professional + additional context (the same shape the employees
+  // page already grants them) with contact emails. The PHONE NUMBER
+  // (§FINAL-ACCEPTANCE: restricted — explicit permission required),
+  // the RESTRICTED employment block and employment dates stay
+  // withheld by default.
+  userProfiles: {
+    level: 'read',
+    sections: { identity: 'read', professional: 'read', contact: 'read', phone: 'none', additional: 'read', restricted: 'none' },
+  },
 };
 
 export const QUALITY_PERMISSIONS: PermissionsMap = {
@@ -483,6 +516,13 @@ export const QUALITY_PERMISSIONS: PermissionsMap = {
   // Organization (Milestone 10) — admin-only by default (safe default)
   organization: 'none',
   settings: 'read',
+  // §USER-PROFILES — the quality function monitors workforce
+  // performance; profile viewing stays at identity + professional
+  // context only (no contact, no phone, no additional, no restricted).
+  userProfiles: {
+    level: 'read',
+    sections: { identity: 'read', professional: 'read', contact: 'none', phone: 'none', additional: 'none', restricted: 'none' },
+  },
 };
 
 export const DEFAULT_PERMISSIONS: PermissionsMap = {
@@ -532,6 +572,22 @@ export const DEFAULT_PERMISSIONS: PermissionsMap = {
   // Organization (Milestone 10) — admin-only by default (safe default)
   organization: 'none',
   settings: 'read',
+  // §USER-PROFILES — §FINAL-ACCEPTANCE approved defaults for the
+  // REGULAR user (server-enforced through the same resolver as every
+  // other page; per-user overrides in the Permission Manager apply on
+  // top unchanged):
+  //   view       → profile picture, full name (identity) · job title,
+  //                department, team (professional) · work email
+  //                (contact)
+  //   restricted → PHONE NUMBER (own section) · responsibilities,
+  //                employee code, employee linkage (additional)
+  //   denied     → employment date, residential address, employment
+  //                status, sensitive administrative information
+  //                (restricted)
+  userProfiles: {
+    level: 'read',
+    sections: { identity: 'read', professional: 'read', contact: 'read', phone: 'none', additional: 'none', restricted: 'none' },
+  },
 };
 
 // Migrate old string permissions to new format
@@ -1050,6 +1106,22 @@ export const PAGE_SECTIONS: Record<string, ReadonlyArray<{ id: string; title: st
     { id: 'decisionSupport', title: 'دعم قرارات الموارد البشرية' },
     { id: 'organization', title: 'الهيكل التنظيمي' },
     { id: 'timeline', title: 'السجل الزمني' },
+  ],
+  // §USER-PROFILES — the field-visibility groups of ANOTHER user's
+  // profile. Enforced SERVER-SIDE by the profile service (an omitted
+  // section never serializes — hiding in the UI is not authorization).
+  // Wire contract: src/lib/profiles/profile-fields.ts reads these ids.
+  // §FINAL-ACCEPTANCE — the PHONE NUMBER is its own section so the
+  // approved default ("restricted — explicit permission required") can
+  // differ from the work email (default-view) inside the same contact
+  // block, grantable independently through the Permission Manager.
+  userProfiles: [
+    { id: 'identity', title: 'الهوية الأساسية' },
+    { id: 'professional', title: 'المعلومات المهنية' },
+    { id: 'contact', title: 'بيانات التواصل' },
+    { id: 'phone', title: 'رقم الجوال' },
+    { id: 'additional', title: 'معلومات إضافية' },
+    { id: 'restricted', title: 'معلومات مقيدة' },
   ],
 };
 

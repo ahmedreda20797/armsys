@@ -44,7 +44,7 @@ import { BarChart3,
   Plus, Pencil, Search, X, Trash2, CalendarDays, Users,
   CheckCircle2, AlertTriangle, Clock, ClipboardList, UserCheck,
   ArrowUpCircle, ArrowDownCircle, ShieldAlert, Ban, Bell, ShieldCheck,
-  ChevronDown, ChevronUp, Filter, Eye, FileText,
+  ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Filter, Eye, FileText,
   TrendingUp, AlertOctagon, LayoutList, Table2,
   ExternalLink,
 } from 'lucide-react';
@@ -131,6 +131,82 @@ const ACTION_OPTIONS = [
 ];
 
 const SCORE_MAP: Record<string, number> = { low: 1, medium: 3, high: 5, critical: 10 };
+
+/** §P1-FIX — server pagination metadata. Always present, and the page
+ *  fields are always numbers: the API has no "return everything" mode. */
+interface FollowUpsPageMeta {
+  month: string | null;
+  count: number;
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  stats?: {
+    total: number;
+    open: number;
+    underFollow: number;
+    resolved: number;
+    highPriority: number;
+    monitoredEmployees: number;
+  };
+}
+
+/** §P1-FIX — the pagination footer, shared by the table and card
+ *  views. Renders only when totalPages > 1 (single-page datasets show
+ *  nothing). Page transitions request ONLY the target page. */
+function PaginationFooter({ meta, setPage, locale }: {
+  meta: FollowUpsPageMeta;
+  setPage: (page: number) => void;
+  locale: 'ar' | 'en';
+}) {
+  const totalPages = meta.totalPages;
+  const page = meta.page;
+  return (
+    <div className="flex items-center justify-between gap-3 mt-3 pt-3 border-t border-slate-700/40">
+      <p className="text-slate-500 text-xs">
+        <T>صفحة </T>{formatInteger(page, locale)} <T>من</T> {formatInteger(totalPages, locale)} <T>— إجمالي</T> {formatInteger(meta.total, locale)} <T>متابعة</T>
+      </p>
+      <div className="flex items-center gap-1.5">
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={page <= 1}
+          onClick={() => { if (page > 1) setPage(page - 1); }}
+          className="text-slate-300 hover:text-white border-slate-600"
+        >
+          <ChevronLeft className="size-3.5" />
+        </Button>
+        {[...Array(Math.min(5, totalPages))].map((_, i) => {
+          let pageNum: number;
+          if (totalPages <= 5) pageNum = i + 1;
+          else if (page <= 3) pageNum = i + 1;
+          else if (page >= totalPages - 2) pageNum = totalPages - 4 + i;
+          else pageNum = page - 2 + i;
+          return (
+            <button
+              key={pageNum}
+              onClick={() => setPage(pageNum)}
+              className={`w-8 h-8 rounded text-xs transition ${pageNum === page
+                ? 'bg-brand-500/20 text-brand-300 border-brand-500/30'
+                : 'text-slate-400 hover:text-white border-slate-600/50'} border`}
+            >
+              {formatInteger(pageNum, locale)}
+            </button>
+          );
+        })}
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={page >= totalPages}
+          onClick={() => { if (page < totalPages) setPage(page + 1); }}
+          className="text-slate-300 hover:text-white border-slate-600"
+        >
+          <ChevronRight className="size-3.5" />
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 /** §I18N-BOUNDARY — enum-label maps are locale-aware [ar, en] tuples;
  *  the value picked by `locale` at the render site. Unknown codes
@@ -380,14 +456,94 @@ export default function FollowUpsPage() {
   //  identity, so periods never overwrite each other's cached snapshot
   //  and the server returns ONLY the selected period's records (plus
   //  the cross-month canonical attention set).
+  const [page, setPage] = useState(1);
+
+  // §P1-FIX — search is now a SERVER filter, so it must not fire one
+  // request per keystroke: the value sent to the server trails the
+  // input by 300 ms (the input itself stays instant — it is the
+  // persisted page state).
+  const [debouncedSearch, setDebouncedSearch] = useState(search);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  // §P1-FIX — reset to page 1 when ANY server-side filter changes (the
+  // "adjust state during render" pattern — no effect, no extra render).
+  const filterKey = [
+    month ?? '', startDate ?? '', endDate ?? '',
+    statusFilter, typeFilter, priorityFilter, deptFilter,
+    overdueOnly ? 'o' : '', dueTodayOnly ? 'd' : '', debouncedSearch,
+  ].join('|');
+  const [prevFilterKey, setPrevFilterKey] = useState(filterKey);
+  if (filterKey !== prevFilterKey) {
+    setPrevFilterKey(filterKey);
+    setPage(1);
+  }
+
+  // The MAIN list query. Its identity is (period, page, filters) ONLY —
+  // it never carries the deep-link highlight, so clearing a highlight
+  // intent can never change its key and bounce the list to page 1.
+  const serverFilters = useMemo(() => ({
+    status: statusFilter,
+    type: typeFilter,
+    priority: priorityFilter,
+    department: deptFilter,
+    q: debouncedSearch,
+    overdue: overdueOnly,
+    dueToday: dueTodayOnly,
+  }), [statusFilter, typeFilter, priorityFilter, deptFilter, debouncedSearch, overdueOnly, dueTodayOnly]);
+
   const followUpsQuery = useFollowUpsList(
     month,
     (startDate || endDate) ? { start: startDate, end: endDate } : null,
     canView,
+    page,
+    50,
+    serverFilters,
   );
   const employeesQuery = useEmployees(canView);
-  const systemUsersQuery = useDashboardUsers('full', canView);
+  // §P1-FIX — the page needs ONLY id/name/role (responsible-person
+  // picker + name lookups). The 'full' variant required controlPanel:view
+  // (403 for non-admins on every load) and shipped emails + permissions.
+  const systemUsersQuery = useDashboardUsers('basic', canView);
   const followUps = followUpsQuery.data?.followUps ?? [];
+
+  // ═══ §DEEP-LINK under server-side pagination ═══
+  // A deep-linked record may live on ANY page. The list query above is
+  // highlight-free, so a separate one-shot LOCATE query runs only when a
+  // highlight is active, the current page has settled, and the target is
+  // NOT on it. The server answers with the page that contains the record
+  // (same filters, same order); the page number is then adopted and the
+  // normal list query loads that page. A target on page 1 (the common
+  // case) costs nothing extra; a missing/out-of-scope target moves nothing.
+  const navHighlightId = useAppStore((s) => s.highlightId);
+  const highlightMissing = canView
+    && !!navHighlightId
+    && followUpsQuery.data !== undefined
+    && !followUpsQuery.isFetching
+    && !followUps.some((item) => item.id === navHighlightId);
+  const locateFilters = useMemo(
+    () => ({ ...serverFilters, highlight: navHighlightId ?? '' }),
+    [serverFilters, navHighlightId],
+  );
+  const locateQuery = useFollowUpsList(
+    month,
+    (startDate || endDate) ? { start: startDate, end: endDate } : null,
+    highlightMissing,
+    1,
+    50,
+    locateFilters,
+  );
+  const located = locateQuery.data;
+  if (navHighlightId && located && !locateQuery.isFetching) {
+    const found = located.followUps.some((item) => item.id === navHighlightId);
+    const locatedPage = located.meta?.page;
+    if (found && typeof locatedPage === 'number' && locatedPage !== page) setPage(locatedPage);
+  }
+
+  // §5.2 — server pagination metadata (always present since the fix).
+  const meta = followUpsQuery.data?.meta;
   const employeeRiskScores = followUpsQuery.data?.employeeRiskScores ?? {};
   // §8/§11 — the AttentionPanel keeps the REAL overdue / due-today
   // population across ALL months: the server computes it over the same
@@ -426,7 +582,7 @@ export default function FollowUpsPage() {
   // dialog on this page; it runs through the SAME unified reporting
   // architecture (registry + runner + ReportView) as every report.
   const [reportOpen, setReportOpen] = useState(false);
-  const [reportMode, setReportMode] = useState<'employee' | 'flat'>('employee');
+  const [reportMode, setReportMode] = useState<'employee' | 'flat' | 'monitoring'>('employee');
 
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<FollowUp | null>(null);
@@ -508,40 +664,33 @@ export default function FollowUpsPage() {
     await queryClient.invalidateQueries({ queryKey: ['followUps'] });
   }, [queryClient]);
 
-  // ═══ Filtered Data ═══
-  const filtered = useMemo(() => {
-    return followUps.filter((item) => {
-      if (startDate && item.date < startDate) return false;
-      if (endDate && item.date > endDate) return false;
-      if (deptFilter !== 'all' && item.department !== deptFilter) return false;
-      if (priorityFilter !== 'all' && item.priorityLevel !== priorityFilter) return false;
-      // §17 — the overdue deep-link shows EXACTLY the overdue records
-      // the canonical metric counts on the dashboard.
-      if (overdueOnly && !isOverdueFollowUp(item)) return false;
-      // §DEEP-LINK — exactly the records the Home "متابعات اليوم" card counts.
-      if (dueTodayOnly && !isDueToday(item)) return false;
+  // ═══ Employee lookup Maps — O(1) per record instead of find() scans
+  //  inside per-record loops (the old filtered loop did N×M on every
+  //  search keystroke over the full dataset). ═══
+  const employeeById = useMemo(() => {
+    const map = new Map<string, Employee>();
+    for (const e of employees) if (e?.id) map.set(e.id, e);
+    return map;
+  }, [employees]);
+  const employeeNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const e of employees) if (e?.id) map.set(e.id, e.name);
+    return map;
+  }, [employees]);
 
-      const empName = item.employeeName || employees.find((e: any) => e.id === item.employeeId)?.name || '';
-      const matchesSearch = search === '' ||
-        empName.toLowerCase().includes(search.toLowerCase()) ||
-        item.subject?.toLowerCase().includes(search.toLowerCase()) ||
-        item.detailedDescription?.toLowerCase().includes(search.toLowerCase());
-      const matchesStatus = statusFilter === 'all' || item.status === statusFilter;
-      const matchesType = typeFilter === 'all' || item.followUpType === typeFilter;
-      return matchesSearch && matchesStatus && matchesType;
-    }).sort((a, b) => {
-      const dateCompare = (b.date || '').localeCompare(a.date || '');
-      if (dateCompare !== 0) return dateCompare;
-      return (b.createdAt || '').localeCompare(a.createdAt || '');
-    });
-  }, [followUps, startDate, endDate, deptFilter, priorityFilter, search, statusFilter, typeFilter, overdueOnly, dueTodayOnly, employees]);
+  // ═══ Filtered Data — §P1-FIX: the SERVER applies every filter
+  //  (status/type/priority/department/search/overdue/dueToday) BEFORE
+  //  pagination AND owns the deterministic order (date desc, createdAt
+  //  desc — so page boundaries match the displayed order). The slice
+  //  arrives ready to render. ═══
+  const filtered = followUps;
 
   // ═══ Group by Employee ═══
   const groupedByEmployee = useMemo(() => {
     const map = new Map<string, { employee: Employee | null; followUps: FollowUp[]; riskScore: number }>();
     for (const item of filtered) {
       if (!map.has(item.employeeId)) {
-        const emp = employees.find((e: any) => e.id === item.employeeId) || null;
+        const emp = employeeById.get(item.employeeId) || null;
         map.set(item.employeeId, { employee: emp, followUps: [], riskScore: employeeRiskScores[item.employeeId] || 0 });
       }
       map.get(item.employeeId)!.followUps.push(item);
@@ -553,13 +702,19 @@ export default function FollowUpsPage() {
     });
   }, [filtered, employees, employeeRiskScores]);
 
-  // ═══ Stats ═══
-  const totalCount = filtered.length;
-  const openCount = filtered.filter(f => f.status === 'open').length;
-  const underFollowCount = filtered.filter(f => f.status === 'under_follow_up' || f.status === 'under_review').length;
-  const resolvedCount = filtered.filter(f => f.status === 'resolved' || f.status === 'closed').length;
-  const highPriorityCount = filtered.filter(f => f.priorityLevel === 'high' || f.priorityLevel === 'critical').length;
-  const monitoredEmployees = new Set(filtered.filter(f => f.status === 'open' || f.status === 'under_follow_up').map(f => f.employeeId)).size;
+  // ═══ Stats — §P1-FIX: the server computes them over the FULL filtered
+  //  population (meta.stats), not the 50-record slice. Client fallback
+  //  only for a legacy-shaped response. ═══
+  const serverStats = meta?.stats as
+    | { total: number; open: number; underFollow: number; resolved: number; highPriority: number; monitoredEmployees: number }
+    | undefined;
+  const totalCount = serverStats?.total ?? filtered.length;
+  const openCount = serverStats?.open ?? filtered.filter(f => f.status === 'open').length;
+  const underFollowCount = serverStats?.underFollow ?? filtered.filter(f => f.status === 'under_follow_up' || f.status === 'under_review').length;
+  const resolvedCount = serverStats?.resolved ?? filtered.filter(f => f.status === 'resolved' || f.status === 'closed').length;
+  const highPriorityCount = serverStats?.highPriority ?? filtered.filter(f => f.priorityLevel === 'high' || f.priorityLevel === 'critical').length;
+  const monitoredEmployees = serverStats?.monitoredEmployees
+    ?? new Set(filtered.filter(f => f.status === 'open' || f.status === 'under_follow_up').map(f => f.employeeId)).size;
 
   // ═══ Employee Search for Form ═══
   const filteredEmployees = useMemo(() => {
@@ -621,7 +776,7 @@ export default function FollowUpsPage() {
 
   const openEdit = (item: FollowUp) => {
     setEditingItem(item);
-    const empName = employees.find((e: any) => e.id === item.employeeId)?.name || '';
+    const empName = employeeNameById.get(item.employeeId) || '';
     setForm(formFromFollowUp(item));
     setEmployeeSearch(empName);
     setIsDialogOpen(true);
@@ -629,7 +784,7 @@ export default function FollowUpsPage() {
 
   // AttentionPanel: reuses the same edit form for the ⋮ action.
   const formFromFollowUp = (item: FollowUp) => {
-    const empName = employees.find((e: any) => e.id === item.employeeId)?.name || '';
+    const empName = employeeNameById.get(item.employeeId) || '';
     return {
       employeeId: item.employeeId,
       date: item.date,
@@ -719,7 +874,7 @@ export default function FollowUpsPage() {
           method: 'PUT',
           body: JSON.stringify(payload),
         });
-        const empName = employees.find((e: any) => e.id === form.employeeId)?.name || editingItem.employeeName || '';
+        const empName = employeeNameById.get(form.employeeId) || editingItem.employeeName || '';
         logUpdate('followUps', 'متابعة يومية', `${empName} - ${form.subject}`);
         toast.success(translateUIText('تم تحديث المتابعة بنجاح', locale));
         // Targeted invalidation: follow-up surfaces + Home metric for
@@ -752,7 +907,7 @@ export default function FollowUpsPage() {
     try {
       const item = followUps.find(f => f.id === id);
       await apiFetch(`/api/follow-ups/${id}`, { method: 'DELETE' });
-      const empName = item?.employeeName || employees.find((e: any) => e.id === item?.employeeId)?.name || '';
+      const empName = item?.employeeName || employeeNameById.get(item?.employeeId ?? '') || '';
       logDelete('followUps', 'متابعة يومية', `${empName} - ${item?.subject || ''}`);
       toast.success(translateUIText('تم حذف المتابعة', locale));
       // The list refetches through the cache invalidation below —
@@ -843,7 +998,7 @@ export default function FollowUpsPage() {
             }}
             items={[
               ...overdueFollowUps.map((f) => {
-                const empName = f.employeeName || employees.find((e: any) => e.id === f.employeeId)?.name || translateUIText('غير معروف', locale);
+                const empName = f.employeeName || employeeNameById.get(f.employeeId) || translateUIText('غير معروف', locale);
                 return {
                   id: f.id,
                   severity: f.priorityLevel === 'critical' ? 'critical' : 'urgent',
@@ -866,7 +1021,7 @@ export default function FollowUpsPage() {
               ...todaysFollowUps
                 .filter((f) => !overdueFollowUps.some((o) => o.id === f.id))
                 .map((f) => {
-                  const empName = f.employeeName || employees.find((e: any) => e.id === f.employeeId)?.name || translateUIText('غير معروف', locale);
+                  const empName = f.employeeName || employeeNameById.get(f.employeeId) || translateUIText('غير معروف', locale);
                   return {
                     id: f.id,
                     severity: 'warning',
@@ -1171,7 +1326,7 @@ export default function FollowUpsPage() {
                       const priorityBadge = getPriorityBadge(item.priorityLevel, locale);
                       const statusBadge = getStatusBadge(item.status, locale);
                       const StatusIcon = getStatusIcon(item.status);
-                      const empName = item.employeeName || employees.find((e: any) => e.id === item.employeeId)?.name || '—';
+                      const empName = item.employeeName || employeeNameById.get(item.employeeId) || '—';
                       // §26 — canonical predicates (same as the dashboard cards)
                       const dueToday = isDueToday(item);
                       const overdueRow = isOverdueFollowUp(item);
@@ -1237,6 +1392,11 @@ export default function FollowUpsPage() {
               </div>
             </CardContent>
           </Card>
+          {/* ═══ §P1-FIX — server-side pagination controls (shared
+              component; the card view renders the same footer). ═══ */}
+          {meta?.totalPages && meta.totalPages > 1 && (
+            <PaginationFooter meta={meta} setPage={setPage} locale={locale} />
+          )}
         </motion.div>
       ) : (
         /* ═══ CARD VIEW ═══ */
@@ -1269,7 +1429,7 @@ export default function FollowUpsPage() {
                             <EmployeeLink
                               employeeId={empId}
                               name={empName}
-                              department={employees.find(e => e.id === empId)?.department}
+                              department={employeeById.get(empId)?.department}
                             />
                           </CardTitle>
                           {empDept && <p className="text-slate-500 text-[11px] mt-0.5">{empDept}</p>}
@@ -1456,6 +1616,12 @@ export default function FollowUpsPage() {
               </motion.div>
             );
           })}
+          {/* ═══ §P1-FIX — the pager serves BOTH views (the card view had
+              none; with server-side pagination as the default it must be
+              reachable from every view mode). ═══ */}
+          {meta?.totalPages && meta.totalPages > 1 && (
+            <PaginationFooter meta={meta} setPage={setPage} locale={locale} />
+          )}
         </motion.div>
       )}
 
@@ -1648,9 +1814,9 @@ export default function FollowUpsPage() {
                 <Label className="text-slate-300 text-sm"><T>الموظف</T></Label>
                 <div className="flex items-center gap-2 px-3 py-2 rounded-md bg-slate-800 border border-slate-600">
                   <div className="size-7 rounded-full bg-slate-700 flex items-center justify-center">
-                    <span className="text-[10px] font-bold text-white">{(employees.find((e: any) => e.id === form.employeeId)?.name || editingItem.employeeName || '?').charAt(0)}</span>
+                    <span className="text-[10px] font-bold text-white">{(employeeNameById.get(form.employeeId) || editingItem.employeeName || '?').charAt(0)}</span>
                   </div>
-                  <span className="text-white text-sm">{employees.find((e: any) => e.id === form.employeeId)?.name || editingItem.employeeName || 'غير معروف'}</span>
+                  <span className="text-white text-sm">{employeeNameById.get(form.employeeId) || editingItem.employeeName || 'غير معروف'}</span>
                 </div>
               </div>
             )}
@@ -1867,7 +2033,7 @@ export default function FollowUpsPage() {
               <T>تحليل حتمي من البيانات الفعلية — بدون أي استنتاجات افتراضية</T>
             </DialogDescription>
           </DialogHeader>
-          <div className="flex items-center gap-1 rounded-lg border border-slate-700/60 bg-slate-950/40 p-1 w-fit">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-700/60 bg-slate-950/40 p-1 max-w-full">
             <button
               type="button"
               onClick={() => setReportMode('employee')}
@@ -1882,11 +2048,20 @@ export default function FollowUpsPage() {
             >
               <T>تفصيلي</T>
             </button>
+            <button
+              type="button"
+              onClick={() => setReportMode('monitoring')}
+              className={`px-3 py-1.5 text-xs rounded-md transition-colors ${reportMode === 'monitoring' ? 'bg-brand-500/20 text-brand-300' : 'text-slate-400 hover:text-slate-200'}`}
+            >
+              <T>نشاط الرصد</T>
+            </button>
           </div>
           {reportMode === 'employee' ? (
             <ReportView reportId="follow-ups-employee" insufficientBelow={5} />
-          ) : (
+          ) : reportMode === 'flat' ? (
             <ReportView reportId="follow-ups" insufficientBelow={5} />
+          ) : (
+            <ReportView reportId="follow-ups-monitoring" insufficientBelow={5} />
           )}
         </DialogContent>
       </Dialog>

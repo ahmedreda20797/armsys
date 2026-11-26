@@ -30,6 +30,8 @@ import { runKpiReport } from './runners/kpi-monthly';
 import { runKpiMasterEmployeeReport } from './runners/kpi-master-employee';
 import { groupQualityDeductionsByEmployee } from './grouping/quality-deductions-grouped';
 import { runFollowUpsReport, runFollowUpsEmployeeReport } from './runners/follow-ups';
+import { runFollowUpsMonitoringReport } from './runners/follow-ups-monitoring';
+import { runEmployeePerformanceHistoryReport } from './runners/employee-history';
 
 // ─────────────────────────────────────────────────────────────
 //  Runner contract
@@ -519,16 +521,146 @@ export const KPI_MASTER_EMPLOYEE_REPORT: RegisteredReport<Record<string, unknown
   },
 };
 
+/**
+ * §5.5 Phase 3 — FOLLOW-UPS MONITORING ACTIVITY report. One row per
+ * monitoring actor (Quality-team creator, or the assigned responsible
+ * person via the actorRole filter) with explicit ACTIVITY definitions:
+ * volumes, closure rate, closure days, overdue, monitoring coverage.
+ * Volume is NOT monitoring quality — the description says so and the
+ * UI renders the basis banner. Internal employee quality monitoring
+ * ONLY — never Sales customer follow-up.
+ */
+export const FOLLOW_UPS_MONITORING_REPORT: RegisteredReport<Record<string, unknown>> = {
+  definition: {
+    reportId: 'follow-ups-monitoring',
+    name: 'تقرير نشاط الرصد — فريق الجودة',
+    description: 'نشاط الرصد الداخلي لفريق الجودة: أحجام السجلات ومعدل الإغلاق وزمن الإغلاق والتغطية الرصدية لكل مُنشئ سجل أو مسؤول متابعة — مؤشرات نشاط لا مؤشرات جودة، وحجم السجلات ليس هدفاً بحد ذاته',
+    domain: 'follow-ups',
+    reportType: 'operational',
+    enabled: true,
+    permission: { pageId: 'followUps', action: 'view', allowedEmployeeScopeModes: ['single', 'multiple', 'all'] },
+    timeMechanism: 'both',
+    allowedScopes: ['selected_month', 'current_month', 'previous_month', 'last_3_months', 'last_6_months', 'current_year', 'custom_range'],
+    allowedFilters: [
+      ...FOLLOW_UPS_FILTERS,
+      {
+        key: 'actorRole', label: 'دور الطرف الراصد', control: 'select',
+        options: [
+          { value: 'creator', label: 'فريق الجودة (مُنشئ السجل)' },
+          { value: 'responsible', label: 'مسؤول المتابعة' },
+        ],
+      },
+    ],
+    visibleColumns: [
+      { key: 'actorName', label: 'الطرف الراصد', origin: 'raw' },
+      { key: 'role', label: 'الدور', origin: 'raw' },
+      { key: 'recordsCreated', label: 'عدد السجلات', origin: 'raw' },
+      { key: 'distinctEmployees', label: 'موظفون تحت الرصد', origin: 'raw' },
+      { key: 'activeRecords', label: 'سجلات نشطة', origin: 'raw' },
+      { key: 'closedRecords', label: 'سجلات مغلقة', origin: 'raw' },
+      { key: 'closureRate', label: 'معدل الإغلاق %', origin: 'raw' },
+      { key: 'avgClosureDays', label: 'متوسط زمن الإغلاق (يوم)', origin: 'raw' },
+      { key: 'overdueRecords', label: 'سجلات متأخرة', origin: 'raw' },
+    ],
+    availableMetrics: [
+      { metricId: 'actors', label: 'عدد الأطراف الراصدة', origin: 'raw', unit: 'count' },
+      { metricId: 'records', label: 'إجمالي سجلات الرصد', origin: 'raw', source: 'followUps', unit: 'count' },
+      { metricId: 'closedRecords', label: 'سجلات مغلقة', origin: 'raw', source: 'followUps', unit: 'count' },
+      { metricId: 'overdueRecords', label: 'سجلات متأخرة', origin: 'raw', source: 'followUps', unit: 'count' },
+      { metricId: 'monitoredEmployees', label: 'موظفون تحت الرصد', origin: 'raw', unit: 'count' },
+      { metricId: 'totalEmployees', label: 'إجمالي الموظفين (النطاق)', origin: 'raw', unit: 'count' },
+      { metricId: 'coveragePercent', label: 'التغطية الرصدية %', origin: 'raw', unit: 'percent' },
+      { metricId: 'recurringGroups', label: 'ملاحظات متكررة (مجموعات)', origin: 'raw', unit: 'count' },
+    ],
+    exportFormats: ['view', 'print', 'excel'],
+    dataMode: 'live',
+  },
+  run: async (ctx) => {
+    const result = await runFollowUpsMonitoringReport(ctx.resolved);
+    return result as unknown as ReportRunnerResult<Record<string, unknown>>;
+  },
+};
+
+/**
+ * §4.6 Phase 3 — EMPLOYEE PERFORMANCE HISTORY report. One row per
+ * period bucket (month/quarter/half-year/year) for ONE employee:
+ * canonical KPI (frozen-first), canonical risk (month-attributed),
+ * quality-monitoring counts, observations, deductions, attendance
+ * context, and per-bucket data coverage. Historical coverage and
+ * missing data are explicit — never fabricated, never zero-filled.
+ */
+export const EMPLOYEE_PERFORMANCE_HISTORY_REPORT: RegisteredReport<Record<string, unknown>> = {
+  definition: {
+    reportId: 'employee-performance-history',
+    name: 'التقرير التاريخي الشامل لأداء الموظف',
+    description: 'صف لكل فترة (شهري/ربع/نصف سنوي/سنوي): نتيجة KPI القانونية وأساسها، درجة الخطر القانونية، نشاط الرصد والملاحظات والخصومات والحضور، مع تغطية البيانات لكل فترة — التاريخ الكامل المتاح للموظف',
+    domain: 'comprehensive',
+    reportType: 'comprehensive',
+    enabled: true,
+    permission: { pageId: 'employee360', action: 'view', allowedEmployeeScopeModes: ['single'] },
+    timeMechanism: 'month-scope',
+    allowedScopes: ['last_3_months', 'last_6_months', 'current_year', 'career'],
+    allowedFilters: [
+      { key: 'employeeId', label: 'الموظف', control: 'employee-single' },
+      {
+        key: 'granularity', label: 'تفصيل الفترات', control: 'select',
+        options: [
+          { value: 'month', label: 'شهري' },
+          { value: 'quarter', label: 'ربع سنوي' },
+          { value: 'half', label: 'نصف سنوي' },
+          { value: 'annual', label: 'سنوي' },
+        ],
+      },
+      {
+        key: 'includeTimeline', label: 'تضمين تفاصيل السجلات', control: 'select',
+        options: [
+          { value: 'false', label: 'بدون تفاصيل السجلات (افتراضي)' },
+          { value: 'true', label: 'مع تفاصيل السجلات' },
+        ],
+      },
+    ],
+    visibleColumns: [
+      { key: 'bucket', label: 'الفترة', origin: 'raw' },
+      { key: 'employeeName', label: 'الموظف', origin: 'raw' },
+      { key: 'department', label: 'القسم', origin: 'raw' },
+      { key: 'kpiScore', label: 'درجة KPI', origin: 'canonical', source: 'final-kpi' },
+      { key: 'kpiBasis', label: 'أساس القيمة', origin: 'canonical', source: 'final-kpi', localize: 'system' },
+      { key: 'riskScore', label: 'درجة الخطر', origin: 'canonical', source: 'risk' },
+      { key: 'riskLevel', label: 'مستوى الخطر', origin: 'canonical', source: 'risk', localize: 'system' },
+      { key: 'followUpsCount', label: 'سجلات الرصد', origin: 'raw' },
+      { key: 'observationsCount', label: 'ملاحظات الجودة', origin: 'raw' },
+      { key: 'deductionsCount', label: 'خصومات الجودة', origin: 'raw' },
+      { key: 'attendanceDays', label: 'أيام خصم الحضور', origin: 'canonical', source: 'attendance' },
+      { key: 'capaCount', label: 'حالات كابا', origin: 'raw' },
+      { key: 'coverage', label: 'تغطية الفترة', origin: 'raw' },
+    ],
+    availableMetrics: [
+      { metricId: 'buckets', label: 'عدد الفترات', origin: 'raw', unit: 'count' },
+      { metricId: 'bucketsWithData', label: 'فترات ببيانات', origin: 'raw', unit: 'count' },
+      { metricId: 'firstRecordedMonth', label: 'أول شهر مسجل', origin: 'raw' },
+      { metricId: 'totalMonitoringRecords', label: 'إجمالي سجلات الرصد', origin: 'raw', source: 'followUps', unit: 'count' },
+    ],
+    exportFormats: ['view', 'print', 'excel'],
+    dataMode: 'hybrid',
+  },
+  run: async (ctx) => {
+    const result = await runEmployeePerformanceHistoryReport(ctx.resolved);
+    return result as unknown as ReportRunnerResult<Record<string, unknown>>;
+  },
+};
+
 /** The registry. Future reports append here — nothing else changes. */
 const REGISTRY: RegisteredReport[] = [
   QUALITY_DEDUCTIONS_REPORT as RegisteredReport,
   QUALITY_DEDUCTIONS_GROUPED_REPORT as RegisteredReport,
   FOLLOW_UPS_REPORT as RegisteredReport,
   FOLLOW_UPS_EMPLOYEE_REPORT as RegisteredReport,
+  FOLLOW_UPS_MONITORING_REPORT as RegisteredReport,
   KPI_MONTHLY_REPORT as RegisteredReport,
   KPI_MTD_REPORT as RegisteredReport,
   KPI_HISTORICAL_REPORT as RegisteredReport,
   KPI_MASTER_EMPLOYEE_REPORT as RegisteredReport,
+  EMPLOYEE_PERFORMANCE_HISTORY_REPORT as RegisteredReport,
 ];
 
 // ─────────────────────────────────────────────────────────────

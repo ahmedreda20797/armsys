@@ -73,6 +73,7 @@ import {
 import { openPrintReport } from '@/components/print/print-report-store';
 import { tableToPrintModel } from '@/components/print/print-adapters';
 import { PageIdentity } from '@/components/shared/PageIdentity';
+import { ExecutiveInsightsPanel } from '@/components/shared/ExecutiveInsightsPanel';
 
 /* ════════════════════════════════════════════════════════════════
    Types
@@ -254,6 +255,9 @@ function SortButton({ field, label, activeField, desc, onToggle }: {
    ════════════════════════════════════════════════════════════════ */
 export default function ReportsPage() {
   const { canView, canEdit, canExport } = usePermissions('reports');
+  // Phase 3 §G — the executive-insights panel is the management-reporting
+  // audience (the API enforces the same kpiReports gate independently).
+  const { canView: canSeeInsights } = usePermissions('kpiReports');
   const { user } = useAuth();
   const { locale } = useLanguage();
   const [month, setMonth] = useState('');
@@ -621,6 +625,12 @@ export default function ReportsPage() {
         iconClassName="bg-linear-to-br from-brand-500/20 to-brand-500/20 border border-brand-500/30 text-brand-400"
         description={translateUIText('تقرير الخصومات والحضور الشهري', locale)}
       />
+
+      {/* ═══════════ Phase 3 §G/§H — Executive Insights (deterministic
+          management insights + advisory AI summary). Rendered only for
+          callers with the kpiReports management-reporting grant; the
+          API enforces the same gate independently. ═══════════ */}
+      <ExecutiveInsightsPanel enabled={canSeeInsights} />
 
       {/* ═══════════ Controls ═══════════ */}
       <motion.div initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }} className="rounded-xl border border-slate-700/40 bg-slate-800/40 backdrop-blur-sm p-4">

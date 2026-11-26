@@ -686,10 +686,48 @@ export function useDashboardUsers(variant: 'basic' | 'full' = 'full', enabled = 
  *      request (pre-existing custom-range semantics, server-side).
  *    • Otherwise the `month` key ("YYYY-MM") is sent; omitted/blank →
  *      current month on both ends. */
+/** §P1-FIX — module-scope select: a stable reference so React Query
+ *  does NOT re-run it on every render. (An inline select is a new
+ *  function each render → data identity changed each render → every
+ *  downstream useMemo recomputed per keystroke. At 5,031 records that
+ *  alone froze the page; at 50 it is still wasted work.) */
+interface FollowUpsListPayload {
+  data?: any[];
+  employeeRiskScores?: Record<string, number>;
+  attention?: FollowUpsAttentionPayload;
+  meta?: any;
+}
+function selectFollowUpsList(payload: FollowUpsListPayload | any[]) {
+  const items = Array.isArray(payload) ? payload : payload?.data || [];
+  const empty = { overdue: [] as any[], dueToday: [] as any[] };
+  return {
+    followUps: Array.isArray(items) ? items : [],
+    employeeRiskScores: (Array.isArray(payload) ? {} : payload?.employeeRiskScores) || {},
+    attention: (!Array.isArray(payload) && payload?.attention) || empty,
+    meta: (!Array.isArray(payload) && payload?.meta) || undefined,
+  };
+}
+
 export function useFollowUpsList(
   month: string | null,
   dateRange: { start?: string; end?: string } | null,
   enabled = true,
+  page: number = 1,
+  pageSize: number = 50,
+  /** §P1-FIX server-side filter push-down — the server applies these
+   *  BEFORE pagination so totals and slices stay consistent. */
+  serverFilters?: {
+    employeeId?: string | null;
+    status?: string | null;
+    type?: string | null;
+    priority?: string | null;
+    department?: string | null;
+    q?: string | null;
+    overdue?: boolean;
+    dueToday?: boolean;
+    /** Deep-link: the server returns the page containing this record. */
+    highlight?: string | null;
+  },
 ) {
   const hasRange = Boolean(dateRange?.start || dateRange?.end);
   const params = new URLSearchParams();
@@ -699,21 +737,34 @@ export function useFollowUpsList(
   } else if (month) {
     params.set('month', month);
   }
+  // §P1-FIX — ALWAYS paginate: page 1 must request page 1 explicitly.
+  // (The old hook omitted `page` on page 1 and the route's legacy
+  // branch returned the ENTIRE period.)
+  params.set('page', String(page > 0 ? page : 1));
+  params.set('pageSize', String(pageSize > 0 ? pageSize : 50));
+  const f = serverFilters;
+  if (f?.employeeId) params.set('employeeId', f.employeeId);
+  if (f?.status && f.status !== 'all') params.set('status', f.status);
+  if (f?.type && f.type !== 'all') params.set('type', f.type);
+  if (f?.priority && f.priority !== 'all') params.set('priority', f.priority);
+  if (f?.department && f.department !== 'all') params.set('department', f.department);
+  if (f?.q && f.q.trim()) params.set('q', f.q.trim());
+  if (f?.overdue) params.set('overdue', '1');
+  if (f?.dueToday) params.set('dueToday', '1');
+  if (f?.highlight) params.set('highlight', f.highlight);
   const periodToken = followUpsPeriodToken(month, dateRange);
+  const filterToken = [
+    f?.employeeId ?? '', f?.status ?? '', f?.type ?? '', f?.priority ?? '',
+    f?.department ?? '', f?.q?.trim() ?? '', f?.overdue ? 'o' : '', f?.dueToday ? 'd' : '',
+    f?.highlight ?? '',
+  ].join('|');
+  const pageToken = page + ':' + pageSize;
   return useQuery({
-    queryKey: [...queryKeys.followUpsList, periodToken],
-    queryFn: () => apiFetch<{ data?: any[]; employeeRiskScores?: Record<string, number>; attention?: FollowUpsAttentionPayload } | any[]>(
+    queryKey: [...queryKeys.followUpsList, periodToken, pageToken, filterToken],
+    queryFn: () => apiFetch<FollowUpsListPayload | any[]>(
       `/api/follow-ups?${params.toString()}`,
     ),
-    select: (payload) => {
-      const items = Array.isArray(payload) ? payload : payload?.data || [];
-      const empty = { overdue: [] as any[], dueToday: [] as any[] };
-      return {
-        followUps: Array.isArray(items) ? items : [],
-        employeeRiskScores: (Array.isArray(payload) ? {} : payload?.employeeRiskScores) || {},
-        attention: (!Array.isArray(payload) && payload?.attention) || empty,
-      };
-    },
+    select: selectFollowUpsList,
     staleTime: freshnessFor('followUps').staleTime,
     enabled,
   });
@@ -827,6 +878,43 @@ export function useRiskCenterMonth(month: string, enabled = true) {
     queryFn: () => apiFetch<any>(`/api/risk-center${month ? `?month=${month}` : ''}`),
     staleTime: freshnessFor('riskCenter').staleTime,
     enabled,
+  });
+}
+
+/** Phase 3 §6.3 — historical risk trend (org-wide or single employee).
+ *  Month-attributed canonical risk + monitoring-coverage disclosure. */
+export function useRiskTrend(months: number, employeeId: string | null, enabled = true) {
+  const params = new URLSearchParams({ months: String(months) });
+  if (employeeId) params.set('employeeId', employeeId);
+  return useQuery({
+    queryKey: [...queryKeys.riskCenter, 'trend', months, employeeId ?? 'org'] as const,
+    queryFn: () => apiFetch<any>(`/api/risk-center/trend?${params.toString()}`),
+    staleTime: freshnessFor('riskCenter').staleTime,
+    enabled,
+  });
+}
+
+/** Phase 3 §6.4 — risk source traceability for one employee/period.
+ *  The contributing records behind every factor count (fail-closed 404
+ *  for out-of-scope employees surfaces as a not-found sentinel). */
+export function useRiskTrace(employeeId: string | null, month: string | null, enabled = true) {
+  return useQuery({
+    queryKey: [...queryKeys.riskCenter, 'trace', employeeId ?? '', month ?? 'rolling'] as const,
+    queryFn: async () => {
+      const params = new URLSearchParams();
+      if (employeeId) params.set('employeeId', employeeId);
+      if (month) params.set('month', month);
+      try {
+        return await apiFetch<any>(`/api/risk-center/trace?${params.toString()}`);
+      } catch (err: any) {
+        if (err?.message === 'الموظف غير موجود') {
+          return { __notFound: true as const };
+        }
+        throw err;
+      }
+    },
+    staleTime: freshnessFor('riskCenter').staleTime,
+    enabled: enabled && !!employeeId,
   });
 }
 

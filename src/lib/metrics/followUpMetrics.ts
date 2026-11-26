@@ -99,11 +99,50 @@ export function isDueToday(f: FollowUpLike, now: Date = new Date()): boolean {
   return startOfDay(due).getTime() === startOfDay(now).getTime();
 }
 
-/** Days between the due date and now; positive = overdue, negative = remaining. */
+/**
+ * Days between the due date and now; positive = overdue, negative = remaining. */
 export function followUpOverdueDays(f: FollowUpLike, now: Date = new Date()): number {
   if (!f.nextFollowUpDate) return 0;
   const due = parseDueDate(f.nextFollowUpDate);
   if (!due) return 0;
   const ms = startOfDay(now).getTime() - startOfDay(due).getTime();
   return Math.floor(ms / (24 * 60 * 60 * 1000));
+}
+
+/**
+ * ONE pass producing exactly `{ overdue: rows.filter(isOverdueFollowUp),
+ * dueToday: rows.filter(isDueToday) }` — for callers that need both sets
+ * over a large population (the follow-ups list route scans the whole
+ * table on every page request).
+ *
+ * It is a composition of the SAME rules, not a second definition: each
+ * row passes the identical active + due-date + parseable gates, and the
+ * two predicates are equivalent to comparing calendar days:
+ *   • isDueToday            ⇔ startOfDay(due) === startOfDay(now)
+ *   • isOverdueFollowUp     ⇔ startOfDay(due) <  startOfDay(now)
+ *     (startOfDay(due) ≤ due and both bounds are local midnights, so
+ *      `due < startOfDay(now)` holds exactly when the due DAY is before
+ *      today). A row can never be in both sets.
+ * `startOfDay(now)` is computed once, and each due date is parsed once
+ * instead of twice. Within each set the input order is preserved, like
+ * `filter`. `equivalence-followup-attention.test.ts` pins this against
+ * the two predicates.
+ */
+export function partitionFollowUpAttention(
+  rows: ReadonlyArray<FollowUpLike>,
+  now: Date = new Date(),
+): { overdue: FollowUpLike[]; dueToday: FollowUpLike[] } {
+  const overdue: FollowUpLike[] = [];
+  const dueToday: FollowUpLike[] = [];
+  const todayStart = startOfDay(now).getTime();
+  for (const f of rows) {
+    if (!isActiveFollowUp(f)) continue;
+    if (!f.nextFollowUpDate) continue;
+    const due = parseDueDate(f.nextFollowUpDate);
+    if (!due) continue;
+    const dueStart = startOfDay(due).getTime();
+    if (dueStart < todayStart) overdue.push(f);
+    else if (dueStart === todayStart) dueToday.push(f);
+  }
+  return { overdue, dueToday };
 }

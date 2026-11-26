@@ -582,6 +582,28 @@ export function usePerformanceHub(employeeId: string | null, month: string | nul
 }
 
 /**
+ * Full-history employee performance intelligence (Phase 3 §4) —
+ * earliest recorded month → current, bucketed by the requested
+ * granularity, with the mandatory historical COVERAGE indicator and
+ * disclosed limitations. Server-gated by employee360:view + scope
+ * (fail-closed 404), so the query only runs when both the dialog is
+ * open and an employee is selected.
+ */
+export function useEmployeeHistory(
+  employeeId: string | null,
+  granularity: 'month' | 'quarter' | 'half' | 'annual' | 'full',
+  enabled: boolean,
+) {
+  const qs = buildQueryString({ employeeId: employeeId ?? undefined, granularity });
+  return useQuery({
+    queryKey: [...reportsKey('employee-history'), employeeId ?? 'none', granularity],
+    queryFn: () => apiFetch(`/api/employee-history${qs}`),
+    enabled: enabled && !!employeeId,
+    staleTime: 60_000,
+  });
+}
+
+/**
  * Deterministic analytics for one employee + period (Phase 5.3 —
  * TypeScript engine, in-process on the server).
  * Analytics layer ONLY — never a KPI source. The server responds

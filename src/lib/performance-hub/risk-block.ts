@@ -71,10 +71,12 @@ export function computePeriodRisk(records: HubPeriodRiskRecords): RiskResult {
     const typeKey = typeof f.followUpType === 'string' ? f.followUpType : '';
     if (typeKey) typeOccurrences.set(typeKey, (typeOccurrences.get(typeKey) ?? 0) + 1);
   }
-  // Repeated: types occurring ≥2 times within the period.
+  // Repeated: ANY type occurring ≥2 times within the period — matches
+  // the canonical buildRiskFactors flag (0/1) so hub and Risk Center
+  // scores are identical for identical inputs.
   let repeatedIssueCount = 0;
   for (const count of typeOccurrences.values()) {
-    if (count >= 2) repeatedIssueCount += 1;
+    if (count >= 2) { repeatedIssueCount = 1; break; }
   }
 
   // ── Complaints (canonical open predicate; direct link only) ──

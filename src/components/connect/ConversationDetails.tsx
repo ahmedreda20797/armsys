@@ -10,7 +10,7 @@
 'use client';
 
 import { useState } from 'react';
-import { ArrowLeftRight, Bell, BellOff, Crown, LogOut, Shield, ShieldOff, Trash2, UserPlus, Users } from 'lucide-react';
+import { ArrowLeftRight, Bell, BellOff, Crown, LogOut, Shield, ShieldOff, Trash2, UserCircle2, UserPlus, Users } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
@@ -43,6 +43,8 @@ export interface ConversationDetailsProps {
   onArchiveToggle: (archived: boolean) => void;
   onMuteToggle: (muted: boolean) => void;
   isMuted: boolean;
+  /** §USER-PROFILES — open a member's permission-filtered profile. */
+  onOpenProfile: (userId: string) => void;
 }
 
 function roleBadge(role: string) {
@@ -61,6 +63,7 @@ export function ConversationDetails({
   onArchiveToggle,
   onMuteToggle,
   isMuted,
+  onOpenProfile,
 }: ConversationDetailsProps) {
   const { data: systemUsers } = useDashboardUsers('full', open);
   const mutations = useConversationMutation(conversationId ?? '');
@@ -218,18 +221,30 @@ export function ConversationDetails({
               const memberIsOwner = m.role === 'owner';
               return (
                 <div key={m.userId} className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 hover:bg-slate-800/60">
-                  <Avatar className="h-8 w-8 border border-slate-700">
-                    {m.photoUrl && <AvatarImage src={m.photoUrl} alt={m.name ?? 'صورة العضو'} />}
-                    <AvatarFallback className="bg-slate-700 text-xs text-slate-200">{initialsOf(m.name)}</AvatarFallback>
-                  </Avatar>
-                  <div className="flex-1 min-w-0">
-                    <p className="text-sm text-slate-200 truncate">
-                      {m.name ?? 'مستخدم'}
-                      {isSelf && <span className="text-slate-500"> (أنت)</span>}
-                    </p>
-                    <p className="text-[11px] text-slate-500 truncate">{m.email ?? ''}</p>
-                  </div>
+                  {/* §USER-PROFILES — the identity block opens the member's
+                      permission-filtered profile overlay (mounted at the
+                      floating root; this dialog stays open underneath). */}
+                  <button
+                    type="button"
+                    onClick={() => onOpenProfile(m.userId)}
+                    className="flex items-center gap-2.5 flex-1 min-w-0 text-right rounded-md hover:bg-slate-800/60 transition-colors focus-visible:outline-2 focus-visible:outline-emerald-400"
+                    aria-label={`عرض الملف الشخصي لـ ${m.name ?? 'العضو'}`}
+                    title="عرض الملف الشخصي"
+                  >
+                    <Avatar className="h-8 w-8 border border-slate-700 shrink-0">
+                      {m.photoUrl && <AvatarImage src={m.photoUrl} alt={m.name ?? 'صورة العضو'} />}
+                      <AvatarFallback className="bg-slate-700 text-xs text-slate-200">{initialsOf(m.name)}</AvatarFallback>
+                    </Avatar>
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm text-slate-200 truncate">
+                        {m.name ?? 'مستخدم'}
+                        {isSelf && <span className="text-slate-500"> (أنت)</span>}
+                      </p>
+                      <p className="text-[11px] text-slate-500 truncate">{m.email ?? ''}</p>
+                    </div>
+                  </button>
                   {roleBadge(m.role)}
+                  <UserCircle2 className="w-4 h-4 text-slate-600 shrink-0" aria-hidden="true" />
 
                   {canManageMembers && !isSelf && (
                     <DropdownMenu>

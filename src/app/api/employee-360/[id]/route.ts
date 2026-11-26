@@ -5,6 +5,7 @@ import { resolveEmployee360SectionGate } from '@/lib/permissions/employee360-acc
 import { resolveSectionAccess, resolveFieldAccess, resolvePageScope } from '@/config/permissions';
 import { loadScopeAssignments } from '@/lib/scope/server';
 import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
+import { getSimpleListLabels } from '@/lib/master-data/simple-lists';
 import { resolveEmployeeOrgLabels, buildEmployeeOrgIndex } from '@/lib/reports/employee-org';
 import { ancestorIds, resolveManagerChain } from '@/lib/organization/graph';
 import { resolveEmployeeScope } from '@/lib/scope';
@@ -122,7 +123,7 @@ export async function GET(
     // ═══ ONE canonical dataset + the HR-decision projection over it ═══
     // (batched, cached reads inside the loaders; the decision service
     // consumes the SAME dataset instance — no second engine run).
-    const [dataset, kpiSettings] = await Promise.all([
+    const [dataset, kpiSettings, followUpTypeLabels] = await Promise.all([
       getEmployeePerformanceDataset({
         employeeId,
         monthKey: selectedMonth,
@@ -131,6 +132,9 @@ export async function GET(
         loaders: defaultPerformanceIntelligenceLoaders,
       }),
       getKpiSettings().catch(() => null),
+      // §DYNAMIC-LABELS — configured category labels for management-facing
+      // attention + timeline text (one cached master-data read).
+      getSimpleListLabels('followUpTypes').catch(() => ({})),
     ]);
 
     const decisionReport = await getHrEmployeeDecisionReport({
@@ -280,6 +284,9 @@ export async function GET(
       hrDeductionRows: empHrDeductions,
       requestRows: empRequests,
       dealRows: empDeals as unknown as Employee360RawRecord[],
+      // §DYNAMIC-LABELS — configured category labels for management-facing
+      // attention + timeline text (one cached master-data read).
+      followUpTypeLabels,
     });
 
     return NextResponse.json(view);

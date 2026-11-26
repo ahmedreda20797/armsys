@@ -20,7 +20,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Info, Loader2, Minus, Search, X } from 'lucide-react';
+import { ArrowRight, Info, Loader2, Minus, Search, UserCircle, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -60,6 +60,9 @@ export interface ConversationWindowProps {
   onMinimize: () => void;
   /** Full close (draft kept for reopen). */
   onClose: () => void;
+  /** §USER-PROFILES — open a participant's permission-filtered profile
+   *  overlay (mounted at the floating root; never unmounts us). */
+  onOpenProfile: (userId: string) => void;
 }
 
 export function ConversationWindow({
@@ -71,6 +74,7 @@ export function ConversationWindow({
   onClearDraft,
   onMinimize,
   onClose,
+  onOpenProfile,
 }: ConversationWindowProps) {
   const [mobileDetailsOpen, setMobileDetailsOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -144,6 +148,12 @@ export function ConversationWindow({
     ? (details.members.find((m) => m.userId !== myUserId)?.photoUrl ?? details.avatarUrl ?? null)
     : (details?.avatarUrl ?? listConversation?.avatarUrl ?? null);
   const headerIsDirect = (details?.type ?? listConversation?.type) === 'direct';
+  // §USER-PROFILES — the OTHER participant of a direct conversation
+  // (authoritative details join; the list projection carries the same
+  // id denormalized for the instant-open path).
+  const directOtherUserId = details?.type === 'direct'
+    ? (details.members.find((m) => m.userId !== myUserId)?.userId ?? listConversation?.directOtherUserId ?? null)
+    : (listConversation?.directOtherUserId ?? null);
 
   // ── Read on view (§SPEC-10) — never while the window is hidden ──
   // §LOOP-GUARD — stable deps + per-target dedupe: repeated effect
@@ -271,18 +281,48 @@ export function ConversationWindow({
           <ArrowRight className="w-4 h-4" />
         </Button>
 
-        <Avatar className="h-8 w-8 border border-slate-700 shrink-0">
-          {headerIsDirect && headerAvatarUrl && (
-            <AvatarImage src={headerAvatarUrl} alt={title} />
-          )}
-          <AvatarFallback className="bg-slate-700/60 text-slate-200 text-[11px] font-bold">
-            {initialsOf(title)}
-          </AvatarFallback>
-        </Avatar>
-        <div className="flex-1 min-w-0">
-          <p className="text-sm font-bold text-slate-200 truncate">{title}</p>
-          <p className="text-[11px] text-slate-500 truncate">{subtitle}</p>
-        </div>
+        {/* §USER-PROFILES — in a DIRECT conversation the avatar + display
+            name open the other participant's permission-filtered profile
+            overlay. The button overlays NOTHING and unmounts NOTHING:
+            the thread, composer draft and polling continue untouched. */}
+        {headerIsDirect && directOtherUserId ? (
+          <button
+            type="button"
+            onClick={() => onOpenProfile(directOtherUserId)}
+            className="flex items-center gap-2 min-w-0 flex-1 rounded-lg text-right hover:bg-slate-800/60 transition-colors -ms-1 ps-1 pe-1 py-1 focus-visible:outline-2 focus-visible:outline-emerald-400"
+            aria-label="عرض الملف الشخصي للمشارك"
+            title="عرض الملف الشخصي"
+          >
+            <Avatar className="h-8 w-8 border border-slate-700 shrink-0">
+              {headerAvatarUrl && (
+                <AvatarImage src={headerAvatarUrl} alt={title} />
+              )}
+              <AvatarFallback className="bg-slate-700/60 text-slate-200 text-[11px] font-bold">
+                {initialsOf(title)}
+              </AvatarFallback>
+            </Avatar>
+            <div className="flex-1 min-w-0 text-right">
+              <p className="text-sm font-bold text-slate-200 truncate">{title}</p>
+              <p className="text-[11px] text-slate-500 truncate">{subtitle}</p>
+            </div>
+            <UserCircle className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
+          </button>
+        ) : (
+          <>
+            <Avatar className="h-8 w-8 border border-slate-700 shrink-0">
+              {headerIsDirect && headerAvatarUrl && (
+                <AvatarImage src={headerAvatarUrl} alt={title} />
+              )}
+              <AvatarFallback className="bg-slate-700/60 text-slate-200 text-[11px] font-bold">
+                {initialsOf(title)}
+              </AvatarFallback>
+            </Avatar>
+            <div className="flex-1 min-w-0">
+              <p className="text-sm font-bold text-slate-200 truncate">{title}</p>
+              <p className="text-[11px] text-slate-500 truncate">{subtitle}</p>
+            </div>
+          </>
+        )}
 
         {/* In-conversation search toggle */}
         <Button
@@ -410,6 +450,7 @@ export function ConversationWindow({
         isMuted={Boolean(listConversation?.mutedUntil && listConversation.mutedUntil > Date.now())}
         onArchiveToggle={handleArchiveToggle}
         onMuteToggle={handleMuteToggle}
+        onOpenProfile={onOpenProfile}
       />
 
       {syncQuery.isFetching && !syncQuery.data && (

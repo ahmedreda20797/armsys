@@ -278,6 +278,9 @@ export interface AssembleEmployee360Input {
   hrDeductionRows: Employee360RawRecord[];
   requestRows: Employee360RawRecord[];
   dealRows: Employee360RawRecord[];
+  /** §DYNAMIC-LABELS — configured follow-up-type labels (key → label)
+   *  from the master-data table (route loads once, cached). */
+  followUpTypeLabels?: Readonly<Record<string, string>>;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -383,10 +386,15 @@ const CAPA_ACTION_LABELS: Record<string, string> = {
   assigned: 'إسناد', completed: 'إكمال', comment: 'تعليق',
 };
 
-/** Human label for a stored follow-up type key (legacy text stays verbatim). */
-function followUpTypeLabel(value: unknown): string {
+/** Human label for a stored follow-up type key (legacy text stays verbatim).
+ *  §DYNAMIC-LABELS — the configured master-data label wins when the
+ *  caller provides the vocabulary; then system resolution; legacy free
+ *  text stays verbatim. A long dynamic category key is NEVER collapsed
+ *  to the unnamed-record fallback (isRecordIdLike excludes key shapes). */
+function followUpTypeLabel(value: unknown, configuredLabels?: Readonly<Record<string, string>>): string {
   const k = typeof value === 'string' ? value.trim() : '';
-  return k === '' ? 'متابعة' : presentSystemOrVerbatim(k, 'ar');
+  if (k === '') return 'متابعة';
+  return configuredLabels?.[k] ?? presentSystemOrVerbatim(k, 'ar');
 }
 
 /** Human label for a stored complaint type key (legacy text stays verbatim). */
@@ -408,6 +416,8 @@ function buildAttention(args: {
   complaintRows: Employee360RawRecord[];
   capaRows: Employee360RawRecord[];
   qualityDeductionRows: Employee360RawRecord[];
+  /** §DYNAMIC-LABELS — configured follow-up-type labels. */
+  followUpTypeLabels?: Readonly<Record<string, string>>;
   now: Date;
 }): Employee360AttentionItem[] {
   const { gate, selectedMonth, dataset, followUpRows, complaintRows, capaRows, qualityDeductionRows, now } = args;
@@ -424,7 +434,7 @@ function buildAttention(args: {
         id: `fu-overdue-${f.id}`,
         severity: String(f.priorityLevel) === 'critical' ? 'critical' : 'urgent',
         source: 'followUp',
-        title: `متابعة متأخرة — ${String(f.subject ?? '') || followUpTypeLabel(f.followUpType)}`,
+        title: `متابعة متأخرة — ${String(f.subject ?? '') || followUpTypeLabel(f.followUpType, args.followUpTypeLabels)}`,
         detail: `الحالة: ${followUpLabel(f)}${f.nextFollowUpDate ? ` · الاستحقاق: ${String(f.nextFollowUpDate)}` : ''}`,
         drill: { page: 'followUps', highlightId: String(f.id), params: { employeeId: String(f.employeeId ?? '') } },
       });
@@ -437,7 +447,7 @@ function buildAttention(args: {
         id: `fu-today-${f.id}`,
         severity: 'warning',
         source: 'followUp',
-        title: `متابعة مستحقة اليوم — ${String(f.subject ?? '') || followUpTypeLabel(f.followUpType)}`,
+        title: `متابعة مستحقة اليوم — ${String(f.subject ?? '') || followUpTypeLabel(f.followUpType, args.followUpTypeLabels)}`,
         detail: `الحالة: ${followUpLabel(f)}`,
         drill: { page: 'followUps', highlightId: String(f.id), params: { employeeId: String(f.employeeId ?? '') } },
       });
@@ -528,6 +538,8 @@ function buildTimeline(args: {
   hrDeductionRows: Employee360RawRecord[];
   requestRows: Employee360RawRecord[];
   dealRows: Employee360RawRecord[];
+  /** §DYNAMIC-LABELS — configured follow-up-type labels. */
+  followUpTypeLabels?: Readonly<Record<string, string>>;
 }): Employee360TimelineEvent[] {
   const { gate, timelineVisible } = args;
   const events: Employee360TimelineEvent[] = [];
@@ -543,7 +555,7 @@ function buildTimeline(args: {
     push({
       type: 'followUp',
       date: asDate(f.date) ?? '',
-      title: `متابعة: ${followUpTypeLabel(f.followUpType)}`,
+      title: `متابعة: ${followUpTypeLabel(f.followUpType, args.followUpTypeLabels)}`,
       description: String(f.subject ?? ''),
       status: String(f.status ?? ''),
       priority: typeof f.priorityLevel === 'string' ? f.priorityLevel : undefined,
@@ -755,6 +767,7 @@ export function assembleEmployee360Profile(input: AssembleEmployee360Input): Emp
         complaintRows: input.complaintRows,
         capaRows: input.capaRows,
         qualityDeductionRows: input.qualityDeductionRows,
+        followUpTypeLabels: input.followUpTypeLabels,
         now,
       })
     : [];
@@ -802,6 +815,7 @@ export function assembleEmployee360Profile(input: AssembleEmployee360Input): Emp
       hrDeductionRows: input.hrDeductionRows,
       requestRows: input.requestRows,
       dealRows: input.dealRows,
+      followUpTypeLabels: input.followUpTypeLabels,
     }),
     activity: {
       followUps: activityOf(input.followUpRows),

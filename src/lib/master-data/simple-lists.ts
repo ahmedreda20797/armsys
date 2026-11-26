@@ -171,6 +171,30 @@ export async function assertSimpleValueIsActive(
 }
 
 /**
+ * §DYNAMIC-LABELS (server side) — key → configured display label for a
+ * simple-list domain, resolved from the master-data table (cached via
+ * lib/db). Consumers: analytics aggregation, report runners and API
+ * serializers so a dynamically added/renamed category always presents
+ * its CONFIGURED label — never a raw internal key. Historical records
+ * whose key no longer exists in the table keep resolving through the
+ * caller's static fallback; a genuinely unknown key is returned to the
+ * caller unchanged (never invented into a name, never merged).
+ */
+export async function getSimpleListLabels(
+  domain: MasterDataSimpleDomain,
+): Promise<Record<string, string>> {
+  const def = SIMPLE_MASTER_DATA_DOMAINS[domain];
+  const records = await getAll<MasterDataListItem>(def.table);
+  const labels: Record<string, string> = {};
+  for (const r of records) {
+    if (r && typeof r.key === 'string' && typeof r.name === 'string' && r.name.trim() !== '') {
+      labels[r.key] = r.name;
+    }
+  }
+  return labels;
+}
+
+/**
  * The ONE write path for bootstrapping/migrating a simple-list
  * domain. Idempotent and additive-only (see module header).
  */

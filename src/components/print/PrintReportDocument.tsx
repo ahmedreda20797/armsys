@@ -22,7 +22,7 @@
 //  no sidebar, no navigation, no tabs, no interactive chrome.
 // ══════════════════════════════════════════════════════════════
 
-import { useEffect } from 'react';
+import { useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { Printer, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -204,6 +204,8 @@ export function PrintReportHost() {
   const report = usePrintReportStore((s) => s.report);
   const close = usePrintReportStore((s) => s.closePrintReport);
   const { locale } = useLanguage();
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const previousFocus = useRef<HTMLElement | null>(null);
 
   // While the print view is open the app shell hides itself in print
   // (body class) and page scrolling is locked behind the overlay.
@@ -212,9 +214,18 @@ export function PrintReportHost() {
     document.body.classList.add('print-report-open');
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
+    // §FOCUS — move focus into the overlay so keyboard users are not
+    // left interacting with the hidden background; restore on close.
+    previousFocus.current = document.activeElement as HTMLElement | null;
+    const focusTarget = scrollRef.current ?? document.body;
+    focusTarget.focus({ preventScroll: true });
     return () => {
       document.body.classList.remove('print-report-open');
       document.body.style.overflow = prevOverflow;
+      // Restore focus to the element that had it before the preview opened.
+      if (previousFocus.current && document.body.contains(previousFocus.current)) {
+        previousFocus.current.focus({ preventScroll: true });
+      }
     };
   }, [report]);
 
@@ -228,10 +239,45 @@ export function PrintReportHost() {
     return () => window.removeEventListener('keydown', onKey);
   }, [report, close]);
 
+  // §SCROLL-TRAP — wheel/touch on the preview must never scroll the
+  // hidden background. When the document scroll container reaches an
+  // edge, the event is consumed instead of bubbling to the body.
+  const trapScroll = useCallback(
+    (e: WheelEvent | TouchEvent) => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const { scrollTop, scrollHeight, clientHeight } = el;
+      const atTop = scrollTop <= 0;
+      const atBottom = scrollTop + clientHeight >= scrollHeight;
+      const delta = 'deltaY' in e ? (e as WheelEvent).deltaY : 0;
+      const goingUp = delta < 0;
+      const goingDown = delta > 0;
+      if ((atTop && goingUp) || (atBottom && goingDown)) {
+        e.preventDefault();
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!report) return;
+    const el = scrollRef.current;
+    el?.addEventListener('wheel', trapScroll, { passive: false });
+    el?.addEventListener('touchmove', trapScroll, { passive: false });
+    return () => {
+      el?.removeEventListener('wheel', trapScroll);
+      el?.removeEventListener('touchmove', trapScroll);
+    };
+  }, [report, trapScroll]);
+
   if (!report) return null;
 
   return createPortal(
-    <div className="print-overlay" role="dialog" aria-label={translateUIText(`معاينة الطباعة — ${report.title}`, locale)}>
+    <div className="print-overlay" role="dialog" aria-modal="true" aria-label={translateUIText(`معاينة الطباعة — ${report.title}`, locale)} onPointerDown={(e) => {
+      // §BACKDROP — clicking the backdrop (outside the document and
+      // toolbar) closes the preview instead of reaching the background.
+      if (e.target === e.currentTarget) close();
+    }}>
       <div className="print-overlay-toolbar no-print">
         <p className="print-overlay-title"><T>معاينة الطباعة — </T>{report.title}</p>
         <div className="flex items-center gap-2">
@@ -245,7 +291,7 @@ export function PrintReportHost() {
           </Button>
         </div>
       </div>
-      <div className="print-overlay-scroll">
+      <div className="print-overlay-scroll" ref={scrollRef}>
         <PrintReportDocument model={report} />
       </div>
     </div>,

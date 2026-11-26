@@ -3,7 +3,8 @@ import { createId } from '@paralleldrive/cuid2';
 import { getAll, withEmployee, sortByDateField, createRecordWithId, getById } from '@/lib/db';
 import { requireAuth, verifyPermission } from '@/lib/verify-permission';
 import { asScopeViewer, employeeInScope, authScopeViewer, filterRowsByEmployeeScope, resolveEmployeeScopeFromDb } from '@/lib/scope/server';
-import { computeRisk, isOverdueFollowUp, isDueToday } from '@/lib/metrics';
+import { computeRisk, isOverdueFollowUp, isDueToday, partitionFollowUpAttention } from '@/lib/metrics';
+import type { FollowUpLike } from '@/lib/metrics';
 import { createSmartNotification } from '@/lib/rules-engine';
 import { dispatchAutomationEvent } from '@/lib/automation/event-bridge';
 import { assertSimpleValueIsActive } from '@/lib/master-data/simple-lists';
@@ -51,6 +52,18 @@ export async function GET(request: NextRequest) {
     const startDate = searchParams.get('startDate');
     const endDate = searchParams.get('endDate');
     const followedBy = searchParams.get('followedBy');
+    // §P1-FIX — server-side SEARCH + canonical attention push-down.
+    // `q` matches subject/description/employee name/id (post-scope, in
+    // memory — the route already holds the scoped rows); `overdue=1` /
+    // `dueToday=1` filter the LIST through the canonical predicates so
+    // deep-link surfaces request exactly the records they display.
+    const q = (searchParams.get('q') ?? '').trim().toLowerCase();
+    const overdueOnlyParam = searchParams.get('overdue') === '1';
+    const dueTodayOnlyParam = searchParams.get('dueToday') === '1';
+    // §DEEP-LINK — when a record id is named, the response is the page
+    // CONTAINING that record (post-sort), so deep-link highlighting
+    // keeps working under server-side pagination.
+    const highlightIdParam = searchParams.get('highlight');
     // §PERF-FOLLOWUPS — the PERIOD dimension, server-side. The selected
     // month ("YYYY-MM", project-wide convention) bounds the RESPONSE:
     // the client never receives history outside the requested period.
@@ -100,14 +113,19 @@ export async function GET(request: NextRequest) {
     // The AttentionPanel must keep showing the REAL overdue / due-today
     // population across ALL months (Home's cards count this same set),
     // so it is computed over the SAME authorized (scope-filtered)
-    // dataset with the CANONICAL predicates — one request, one data
-    // source, no second fetch, no month window.
-    const attentionOverdue = sortByDateField(
-      scopedRecords.filter((r: any) => isOverdueFollowUp(r)),
-      'nextFollowUpDate',
-      'asc',
-    );
-    const attentionDueToday = scopedRecords.filter((r: any) => isDueToday(r));
+    // dataset with the CANONICAL rules — one request, one data source,
+    // no second fetch, no month window.
+    // §P1-FIX — ONE pass instead of two. This scan touches every row of
+    // the table on every page request and was the single largest
+    // remaining per-request cost (~24 of ~45 ms at 20k rows): each due
+    // date was parsed twice and "start of today" recomputed per row.
+    // partitionFollowUpAttention is the canonical module's own
+    // single-pass composition of the SAME two predicates (equivalence
+    // pinned by equivalence-followup-attention.test.ts).
+    const attentionNow = new Date();
+    const attention = partitionFollowUpAttention(scopedRecords as FollowUpLike[], attentionNow);
+    const attentionOverdue = sortByDateField(attention.overdue, 'nextFollowUpDate', 'asc');
+    const attentionDueToday = attention.dueToday;
 
     if (employeeId) records = records.filter((r: any) => r.employeeId === employeeId);
     if (status) records = records.filter((r: any) => r.status === status);
@@ -116,41 +134,64 @@ export async function GET(request: NextRequest) {
     if (responsiblePerson) records = records.filter((r: any) => r.responsiblePerson === responsiblePerson);
     if (department) records = records.filter((r: any) => r.department === department);
     if (followedBy) records = records.filter((r: any) => r.createdById === followedBy);
-
-    records = sortByDateField(records, 'date', 'desc');
-
-    const recordsWithEmployee = await withEmployee(
-      records.filter((r: any) => r.employeeId) as any[]
-    );
-
-    const enrichedMap = new Map(recordsWithEmployee.map((r: any) => [r.id, r]));
-    const merged = records.map((r: any) => enrichedMap.get(r.id) || r);
-
-    // Calculate risk scores for employee summary — canonical computeRisk()
-    // (derived from the PERIOD-BOUNDED dataset — the grouped view these
-    // scores feed shows exactly that period).
-    const empFollowUpMap = new Map<string, any[]>();
-    for (const r of merged) {
-      const eid = (r as any).employeeId;
-      if (!eid) continue;
-      if (!empFollowUpMap.has(eid)) empFollowUpMap.set(eid, []);
-      empFollowUpMap.get(eid)!.push(r);
+    // §P1-FIX — canonical attention push-down (before pagination; the
+    // SAME predicates the dashboard and the attention panel count).
+    if (overdueOnlyParam) records = records.filter((r: any) => isOverdueFollowUp(r));
+    if (dueTodayOnlyParam) records = records.filter((r: any) => isDueToday(r));
+    // §P1-FIX — server-side search across the stored text fields the
+    // page searched client-side (subject, description, employee name,
+    // employee id). Post-scope in-memory: no extra reads.
+    if (q) {
+      records = records.filter((r: any) =>
+        String(r.subject ?? '').toLowerCase().includes(q)
+        || String(r.detailedDescription ?? '').toLowerCase().includes(q)
+        || String(r.employeeName ?? '').toLowerCase().includes(q)
+        || String(r.employeeId ?? '').toLowerCase().includes(q));
     }
-    const empRiskMap = new Map<string, number>();
-    for (const [eid, fuList] of empFollowUpMap) {
-      const open = fuList.filter((f: any) => ACTIVE_FOLLOWUP_STATUSES.includes(f.status));
-      const high = fuList.filter((f: any) => f.priorityLevel === 'high' && ACTIVE_FOLLOWUP_STATUSES.includes(f.status));
-      const critical = fuList.filter((f: any) => f.priorityLevel === 'critical' && ACTIVE_FOLLOWUP_STATUSES.includes(f.status));
-      const risk = computeRisk({
-        delayCount: 0, absenceCount: 0, qualityCount: 0, hrCount: 0,
-        openFollowUpCount: open.length,
-        highPriorityFollowUpCount: high.length,
-        criticalFollowUpCount: critical.length,
-        openComplaintCount: 0,
-        repeatedIssueCount: 0,
-        openCapaCount: 0, overdueCapaCount: 0, criticalCapaCount: 0, reopenedCapaCount: 0,
-      });
-      empRiskMap.set(eid, risk.score);
+
+    // §5.2 Phase 3 — TEAM filter: the REAL org-team label through the
+    // shared org resolver (records carry department/position snapshots
+    // only; team membership lives on the employee's org node). Resolved
+    // lazily — one extra CACHED orgNodes read, only when a team is set.
+    const teamParam = searchParams.get('team');
+    if (teamParam) {
+      const { loadOrgIndex, resolveEmployeeOrgLabelsMap } = await import('@/lib/reports/employee-org');
+      const orgIndex = await loadOrgIndex();
+      const { getEmployeeMap } = await import('@/lib/db');
+      const employeesForTeam = await getEmployeeMap();
+      const employeeArray = [...employeesForTeam.keys()].map((id) => ({ id }));
+      const labels = resolveEmployeeOrgLabelsMap(orgIndex, employeeArray as Array<{ id: string }>);
+      const teamEmployeeIds = new Set<string>();
+      for (const [empId, l] of labels) {
+        if (l.team === teamParam) teamEmployeeIds.add(empId);
+      }
+      records = records.filter((r: any) => teamEmployeeIds.has(r.employeeId));
+    }
+
+    // §P1-FIX — ONE deterministic order owned by the server: date desc,
+    // then createdAt desc. This is exactly the order the page displayed
+    // before (it sorted client-side by the same keys), so page
+    // boundaries and the rendered order can never disagree on ties.
+    records = [...records].sort((a: any, b: any) => {
+      const dateCompare = String(b.date ?? '').localeCompare(String(a.date ?? ''));
+      if (dateCompare !== 0) return dateCompare;
+      return String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? ''));
+    });
+
+    // §P1-FIX — per-employee follow-up risk counts (canonical computeRisk,
+    // derived from the FILTERED period set — the same inputs as before)
+    // accumulated in ONE pass without materializing per-employee record
+    // arrays. computeRisk itself runs ONLY for the employees on the page
+    // (≤ pageSize records) instead of once per distinct employee.
+    const fuCounts = new Map<string, { open: number; high: number; critical: number }>();
+    for (const r of records as any[]) {
+      const eid = r.employeeId;
+      if (!eid) continue;
+      let c = fuCounts.get(eid);
+      if (!c) { c = { open: 0, high: 0, critical: 0 }; fuCounts.set(eid, c); }
+      if (ACTIVE_FOLLOWUP_STATUSES.includes(r.status)) c.open += 1;
+      if (r.priorityLevel === 'high' && ACTIVE_FOLLOWUP_STATUSES.includes(r.status)) c.high += 1;
+      if (r.priorityLevel === 'critical' && ACTIVE_FOLLOWUP_STATUSES.includes(r.status)) c.critical += 1;
     }
 
     // §PERF-FOLLOWUPS diagnostics — prove the bound (records considered
@@ -159,16 +200,92 @@ export async function GET(request: NextRequest) {
     if (process.env.NODE_ENV !== 'production') {
       console.info(
         `[follow-ups] period=${hasExplicitRange ? `${startDate ?? ''}..${endDate ?? ''}` : month} `
-        + `scoped=${scopedRecords.length} returned=${merged.length} `
+        + `scoped=${scopedRecords.length} total=${records.length} `
         + `attention(overdue=${attentionOverdue.length},dueToday=${attentionDueToday.length}) ${durationMs}ms`,
       );
     }
 
+    // ── §P1-FIX — SERVER-SIDE PAGINATION IS THE DEFAULT AND THE CAP IS
+    //    UNCONDITIONAL. The previous contract made pagination opt-in
+    //    (`page` had to be sent) and the real page never sent it for
+    //    page 1 — so the initial load silently returned the ENTIRE
+    //    period. Now EVERY response is one bounded slice of the sorted,
+    //    filtered set: default page=1, pageSize=50, hard cap 50. There
+    //    is deliberately NO "return everything" escape hatch.
+    //      • `highlight=<recordId>` returns the page CONTAINING that
+    //        record (deep-link parity under pagination);
+    //      • risk scores, the attention set and meta.stats are computed
+    //        over the FULL authorized filtered set — pagination bounds
+    //        the record slice, never the aggregates.
+    const pageParam = Number(searchParams.get('page') ?? 1);
+    const sizeParam = Number(searchParams.get('pageSize') ?? 50);
+    const pageSize = Math.min(50, Math.max(10, Math.trunc(sizeParam) || 50));
+    const total = records.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    let pageNumber = Math.min(Math.max(1, Math.trunc(pageParam) || 1), totalPages);
+    // Deep-link: land on the page that holds the named record.
+    if (highlightIdParam) {
+      const idx = records.findIndex((r: any) => r.id === highlightIdParam);
+      if (idx >= 0) pageNumber = Math.floor(idx / pageSize) + 1;
+    }
+    const pageRecords = records.slice((pageNumber - 1) * pageSize, pageNumber * pageSize);
+
+    // ── meta.stats over the FULL filtered set (one pass): the stat
+    //    cards describe the filtered population, not the 50-record slice.
+    const stats = { total: records.length, open: 0, underFollow: 0, resolved: 0, highPriority: 0, monitoredEmployees: 0 };
+    {
+      const monitored = new Set<string>();
+      for (const r of records as any[]) {
+        if (r.status === 'open') stats.open += 1;
+        if (r.status === 'under_follow_up' || r.status === 'under_review') stats.underFollow += 1;
+        if (r.status === 'resolved' || r.status === 'closed') stats.resolved += 1;
+        if (r.priorityLevel === 'high' || r.priorityLevel === 'critical') stats.highPriority += 1;
+        if (r.status === 'open' || r.status === 'under_follow_up') monitored.add(r.employeeId);
+      }
+      stats.monitoredEmployees = monitored.size;
+    }
+
+    // ── Risk scores ONLY for the employees on this page (canonical
+    //    computeRisk over the per-employee counts accumulated above — the
+    //    score keeps its full-period meaning; only the work is bounded).
+    const empRiskMap = new Map<string, number>();
+    for (const r of pageRecords as any[]) {
+      const eid = r.employeeId;
+      if (!eid || empRiskMap.has(eid)) continue;
+      const c = fuCounts.get(eid) ?? { open: 0, high: 0, critical: 0 };
+      const risk = computeRisk({
+        delayCount: 0, absenceCount: 0, qualityCount: 0, hrCount: 0,
+        openFollowUpCount: c.open,
+        highPriorityFollowUpCount: c.high,
+        criticalFollowUpCount: c.critical,
+        openComplaintCount: 0,
+        repeatedIssueCount: 0,
+        openCapaCount: 0, overdueCapaCount: 0, criticalCapaCount: 0, reopenedCapaCount: 0,
+      });
+      empRiskMap.set(eid, risk.score);
+    }
+
+    // Enrich ONLY the page slice with employee name/department — one
+    // cached employee read; records outside the page are never enriched.
+    const recordsWithEmployee = await withEmployee(
+      pageRecords.filter((r: any) => r.employeeId) as any[]
+    );
+    const enrichedMap = new Map(recordsWithEmployee.map((r: any) => [r.id, r]));
+    const data = pageRecords.map((r: any) => enrichedMap.get(r.id) || r);
+
     return NextResponse.json({
-      data: merged,
+      data,
       employeeRiskScores: Object.fromEntries(empRiskMap),
       attention: { overdue: attentionOverdue, dueToday: attentionDueToday },
-      meta: { month: hasExplicitRange ? null : month, count: merged.length },
+      meta: {
+        month: hasExplicitRange ? null : month,
+        count: total,
+        page: pageNumber,
+        pageSize,
+        total,
+        totalPages,
+        stats,
+      },
     });
   } catch (error) {
     console.error('Fetch follow-ups error:', error);

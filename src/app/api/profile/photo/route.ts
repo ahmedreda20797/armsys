@@ -69,8 +69,11 @@ export async function POST(request: Request) {
       entityType: 'userPhoto',
       entityId: auth.userId,
       monthKey: null,
-      before: { photoURL: user.photoURL ?? null },
-      after: { photoURL },
+      // §AUDIT-NO-IMAGE-PAYLOAD — the audit record NEVER carries the
+      // image bytes / data: URL: only whether an image existed before
+      // and after the operation (identity metadata only).
+      before: { photoExisted: Boolean(user.photoURL) },
+      after: { photoExisted: true },
       details: `تحديث الصورة الشخصية للحساب ${user.name ?? auth.userId}`,
     });
 
@@ -101,8 +104,9 @@ export async function DELETE(request: Request) {
       entityType: 'userPhoto',
       entityId: auth.userId,
       monthKey: null,
-      before: { photoURL: user.photoURL ?? null },
-      after: { photoURL: null },
+      // §AUDIT-NO-IMAGE-PAYLOAD — existence flags only, never the image.
+      before: { photoExisted: Boolean(user.photoURL) },
+      after: { photoExisted: false },
       details: `حذف الصورة الشخصية للحساب ${user.name ?? auth.userId}`,
     });
 

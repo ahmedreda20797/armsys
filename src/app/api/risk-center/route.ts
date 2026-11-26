@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { isOpenComplaintStatus } from '@/lib/complaints/complaint-status';
 import { getAllBatch } from '@/lib/db';
 import { dedupeEmployeesByIdentity, employeeIdentityKey } from '@/lib/risk/employee-identity';
 import { requireAuth, verifyPermission } from '@/lib/verify-permission';
@@ -8,14 +7,13 @@ import { loadOrgIndex, resolveEmployeeOrgLabelsMap } from '@/lib/reports/employe
 import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
 // Canonical metric layer — the ONLY risk/overdue definitions in the system.
 import {
-  computeRisk,
-  levelForScore,
-  isOverdueCAPA,
-  isClosedCAPA,
   isTerminalCAPA,
   RISK_LEVEL_BANDS,
   type RiskBreakdown,
 } from '@/lib/metrics';
+// Phase 3 — the ONE shared factor-counting implementation (extracted
+// verbatim from this route; adds per-factor record-id traceability).
+import { buildRiskFactors, thirtyDaysAgoKey, type RiskFactorRecords } from '@/lib/risk-intelligence/factors';
 
 interface EmployeeRisk {
   employeeId: string;
@@ -26,6 +24,9 @@ interface EmployeeRisk {
   riskLevel: 'low' | 'medium' | 'high' | 'critical';
   // Canonical breakdown shape — every factor is { count, points }.
   breakdown: RiskBreakdown;
+  // §6.4 Phase 3 TRACEABILITY — the source record ids behind every
+  // factor count (follow-ups, deductions, complaints, CAPA, attendance).
+  factorRecords: RiskFactorRecords;
   openCases: number;
   lastActivity: string;
   trend: 'increasing' | 'stable' | 'improving';
@@ -121,191 +122,66 @@ export async function GET(request: NextRequest) {
       { optionalLink: true, relatedEmployeeIdsField: 'relatedEmployeeIds' },
     );
 
-    // ── 30-day window ──
+    // ── Time windows (route-owned display heuristics) ──
     const now = new Date();
-    const thirtyDaysAgo = new Date(now);
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-    const thirtyDaysAgoStr = thirtyDaysAgo.toISOString().split('T')[0];
-
-    // ── 7-day window ──
+    const thirtyDaysAgoStr = thirtyDaysAgoKey(now);
     const sevenDaysAgo = new Date(now);
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
     const sevenDaysAgoStr = sevenDaysAgo.toISOString().split('T')[0];
-
-    // ── §14 month attribution helpers (only active when monthKey set) ──
-    // A record belongs to the month when its stored date/month field
-    // falls inside it — each table uses its OWN stored field verbatim.
-    const inMonth = (record: any, fields: readonly string[]): boolean => {
-      if (!monthKey) return true;
-      for (const field of fields) {
-        const v = record[field];
-        if (typeof v === 'string') {
-          if (/^\d{4}-\d{2}/.test(v) && v.slice(0, 7) === monthKey) return true;
-          // DD/MM/YYYY display dates → compare month+year.
-          const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(v);
-          if (m && `${m[3]}-${m[2]}` === monthKey) return true;
-          // MM/YYYY month labels.
-          const mm = /^(\d{2})\/(\d{4})$/.exec(v);
-          if (mm && `${mm[2]}-${mm[1]}` === monthKey) return true;
-        }
-      }
-      return false;
-    };
-
     const monthScoped = monthKey !== null;
-    const attRecordsForScore = monthScoped
-      ? attendanceRecords.filter((r: any) => inMonth(r, ['date']))
-      : attendanceRecords;
-    const qualityForScore = monthScoped
-      ? qualityDeductions.filter((r: any) => inMonth(r, ['month', 'date']))
-      : qualityDeductions;
-    const hrForScore = monthScoped
-      ? hrDeductions.filter((r: any) => inMonth(r, ['month', 'deductionDate']))
-      : hrDeductions;
-    const followUpsForScore = monthScoped
-      ? followUps.filter((r: any) => inMonth(r, ['date']))
-      : followUps;
-    const complaintsForScore = monthScoped
-      ? complaints.filter((r: any) => inMonth(r, ['createdAt']))
-      : complaints;
-    const capaForScore = monthScoped
-      ? capaCases.filter((r: any) => inMonth(r, ['createdAt']))
-      : capaCases;
 
-    // ── Pre-compute factor stats per IDENTITY (merged duplicates) ──
-    const empAttendance = new Map<string, { delays: number; absences: number; lastDate: string }>();
-    for (const r of attRecordsForScore) {
-      const key = idKey(r.employeeId);
-      if (!key) continue;
-      if (!empAttendance.has(key)) {
-        empAttendance.set(key, { delays: 0, absences: 0, lastDate: '' });
-      }
-      const stat = empAttendance.get(key)!;
-      if (r.status === 'late') stat.delays += 1;
-      if (r.status === 'absent') stat.absences += 1;
-      if (r.date > stat.lastDate) stat.lastDate = r.date;
-    }
-
-    // ── Pre-compute quality deductions per identity (all time) ──
-    const empQuality = new Map<string, number>();
-    for (const q of qualityForScore) {
-      const key = idKey(q.employeeId);
-      if (!key) continue;
-      empQuality.set(key, (empQuality.get(key) || 0) + 1);
-    }
-
-    // ── Pre-compute HR deductions per identity ──
-    const empHr = new Map<string, number>();
-    for (const h of hrForScore) {
-      const key = idKey(h.employeeId);
-      if (!key) continue;
-      empHr.set(key, (empHr.get(key) || 0) + 1);
-    }
-
-    // ── Pre-compute follow-up stats per identity ──
-    const empFollowUps = new Map<string, { open: number; high: number; critical: number; repeated: number; lastDate: string }>();
-    for (const f of followUpsForScore) {
-      const key = idKey(f.employeeId);
-      if (!key) continue;
-      if (!empFollowUps.has(key)) {
-        empFollowUps.set(key, { open: 0, high: 0, critical: 0, repeated: 0, lastDate: '' });
-      }
-      const stat = empFollowUps.get(key)!;
-      if (f.status === 'open' || f.status === 'under_follow_up' || f.status === 'under_review') stat.open += 1;
-      if (f.priorityLevel === 'high') stat.high += 1;
-      if (f.priorityLevel === 'critical') stat.critical += 1;
-      // Repeated: same type within 30 days
-      const recentSameType = followUpsForScore.filter(
-        (other: any) => other.employeeId === f.employeeId && other.followUpType === f.followUpType && other.date >= thirtyDaysAgoStr && other.id !== f.id
-      );
-      if (recentSameType.length > 0) stat.repeated = 1;
-      if (f.date > stat.lastDate) stat.lastDate = f.date;
-    }
-
-    // ── Pre-compute complaints per identity ──
-    const empComplaints = new Map<string, { open: number; lastDate: string }>();
-    for (const c of complaintsForScore) {
-      if (!c.employeeId) continue;
-      const key = idKey(c.employeeId);
-      if (!key) continue;
-      if (!empComplaints.has(key)) {
-        empComplaints.set(key, { open: 0, lastDate: '' });
-      }
-      const stat = empComplaints.get(key)!;
-      if (isOpenComplaintStatus(c.status)) stat.open += 1;
-      if ((c.createdAt || '') > stat.lastDate) stat.lastDate = c.createdAt || '';
-    }
-
-    // ── Pre-compute CAPA stats per employee ──
-    const empCapa = new Map<string, { open: number; overdue: number; critical: number; reopened: number; capaIds: string[]; lastDate: string }>();
-
-    for (const c of capaForScore) {
-      // Collect CAPAs linked directly via employeeId or via relatedEmployeeIds
-      const linkedIds: string[] = [];
-      if (c.employeeId) linkedIds.push(c.employeeId);
-      if (c.relatedEmployeeIds && Array.isArray(c.relatedEmployeeIds)) {
-        linkedIds.push(...c.relatedEmployeeIds);
-      }
-
-      const terminal = isTerminalCAPA(c);
-
-      for (const eid of linkedIds) {
-        const key = idKey(eid);
-        if (!key) continue;
-        if (!empCapa.has(key)) {
-          empCapa.set(key, { open: 0, overdue: 0, critical: 0, reopened: 0, capaIds: [], lastDate: '' });
-        }
-        const stat = empCapa.get(key)!;
-
-        if (!terminal) {
-          stat.open += 1;
-          // Canonical overdue rule (correctiveDueDate-aware, single source)
-          if (isOverdueCAPA(c, now)) stat.overdue += 1;
-          if (c.priority === 'critical') stat.critical += 1;
-          if (c.status === 'reopened') stat.reopened += 1;
-        }
-
-        // Track CAPA IDs for this employee (for "View CAPA" button)
-        if (!stat.capaIds.includes(c.id)) {
-          stat.capaIds.push(c.id);
-        }
-
-        if ((c.updatedAt || c.createdAt || '') > stat.lastDate) {
-          stat.lastDate = c.updatedAt || c.createdAt || '';
-        }
-      }
-    }
+    // ── §14 factor counting — the ONE shared implementation ──
+    // Extracted verbatim into lib/risk-intelligence/factors.ts so the
+    // Risk Center, the risk TREND and the risk TRACE endpoints derive
+    // counts (and now record-id evidence) through the SAME code. The
+    // canonical computeRisk formula is untouched.
+    const factors = buildRiskFactors(
+      {
+        attendance: attendanceRecords,
+        qualityDeductions,
+        hrDeductions,
+        followUps,
+        complaints,
+        capaCases,
+      },
+      idKey,
+      { monthKey, now, thirtyDaysAgoStr },
+    );
 
     // ── Build risk for each employee ──
     const risks: EmployeeRisk[] = [];
 
     for (const emp of employees) {
       const identity = employeeIdentityKey(emp);
-      const att = empAttendance.get(identity) || { delays: 0, absences: 0, lastDate: '' };
-      const qCount = empQuality.get(identity) || 0;
-      const hCount = empHr.get(identity) || 0;
-      const fu = empFollowUps.get(identity) || { open: 0, high: 0, critical: 0, repeated: 0, lastDate: '' };
-      const comp = empComplaints.get(identity) || { open: 0, lastDate: '' };
-      const capa = empCapa.get(identity) || { open: 0, overdue: 0, critical: 0, reopened: 0, capaIds: [], lastDate: '' };
+      const bundle = factors.get(identity);
 
       // Canonical risk score — the ONLY formula in the system.
       // Zero-risk employees are INCLUDED with score 0 so lowRiskCount
       // reflects the true workforce, not just employees with any factor.
-      const { score: totalScore, level: riskLevel, breakdown } = computeRisk({
-        delayCount: att.delays,
-        absenceCount: att.absences,
-        qualityCount: qCount,
-        hrCount: hCount,
-        openFollowUpCount: fu.open,
-        highPriorityFollowUpCount: fu.high,
-        criticalFollowUpCount: fu.critical,
-        openComplaintCount: comp.open,
-        repeatedIssueCount: fu.repeated,
-        openCapaCount: capa.open,
-        overdueCapaCount: capa.overdue,
-        criticalCapaCount: capa.critical,
-        reopenedCapaCount: capa.reopened,
-      });
+      const { score: totalScore, level: riskLevel, breakdown } = bundle?.result ?? {
+        score: 0,
+        level: 'low' as const,
+        breakdown: {
+          delay: { count: 0, points: 0 }, absence: { count: 0, points: 0 },
+          quality: { count: 0, points: 0 }, hr: { count: 0, points: 0 },
+          openFollowUp: { count: 0, points: 0 }, highPriorityFollowUp: { count: 0, points: 0 },
+          criticalFollowUp: { count: 0, points: 0 }, complaint: { count: 0, points: 0 },
+          repeatedIssue: { count: 0, points: 0 }, openCapa: { count: 0, points: 0 },
+          overdueCapa: { count: 0, points: 0 }, criticalCapa: { count: 0, points: 0 },
+          reopenedCapa: { count: 0, points: 0 },
+        } satisfies RiskBreakdown,
+      };
+      const input = bundle?.input;
+      const att = { delays: input?.delayCount ?? 0, absences: input?.absenceCount ?? 0 };
+      const qCount = input?.qualityCount ?? 0;
+      const hCount = input?.hrCount ?? 0;
+      const fu = {
+        open: input?.openFollowUpCount ?? 0,
+        critical: input?.criticalFollowUpCount ?? 0,
+        repeated: input?.repeatedIssueCount ?? 0,
+      };
+      const comp = { open: input?.openComplaintCount ?? 0 };
+      const capa = { open: input?.openCapaCount ?? 0, overdue: input?.overdueCapaCount ?? 0, reopened: input?.reopenedCapaCount ?? 0 };
 
       // ── Trend (simple heuristic: recent 7 days activity vs older) ──
       // §14: in month-attributed mode the 7-day trend is NOT computable
@@ -340,10 +216,6 @@ export async function GET(request: NextRequest) {
       if (capa.reopened > 0) recommendations.push('حالات كابا معاد فتحها — مراجعة فعالية الإجراءات التصحيحية');
       if (capa.open >= 3) recommendations.push('عدد كبير من حالات كابا المفتوحة — تحليل نمطي مطلوب');
 
-      // ── Last Activity ──
-      const dates = [att.lastDate, fu.lastDate, comp.lastDate, capa.lastDate].filter(Boolean);
-      const lastActivity = dates.length > 0 ? dates.sort().reverse()[0] : '';
-
       risks.push({
         employeeId: emp.id,
         employeeName: emp.name,
@@ -352,11 +224,17 @@ export async function GET(request: NextRequest) {
         riskScore: totalScore,
         riskLevel,
         breakdown,
+        factorRecords: bundle?.records ?? {
+          delay: [], absence: [], quality: [], hr: [],
+          openFollowUp: [], highPriorityFollowUp: [], criticalFollowUp: [],
+          complaint: [], repeatedIssue: [],
+          openCapa: [], overdueCapa: [], criticalCapa: [], reopenedCapa: [],
+        },
         openCases: fu.open + comp.open + capa.open,
-        lastActivity,
+        lastActivity: bundle?.lastActivity ?? '',
         trend,
         recommendations,
-        capaIds: capa.capaIds,
+        capaIds: bundle?.capaIds ?? [],
       });
     }
 

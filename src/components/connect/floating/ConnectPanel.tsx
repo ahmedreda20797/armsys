@@ -16,7 +16,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { Loader2, MessagesSquare, Network, Search, Users, X } from 'lucide-react';
+import { Loader2, MessagesSquare, Network, Search, UserCircle2, Users, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
@@ -34,6 +34,9 @@ export interface ConnectPanelProps {
   pendingAccountId: string | null;
   onSelectConversation: (conversationId: string) => void;
   onPickAccount: (userId: string) => void;
+  /** §USER-PROFILES — open an account's permission-filtered profile
+   *  WITHOUT starting a conversation (separate affordance). */
+  onOpenProfile: (userId: string) => void;
   onClose: () => void;
   onNewGroup: () => void;
 }
@@ -55,6 +58,7 @@ export function ConnectPanel({
   pendingAccountId,
   onSelectConversation,
   onPickAccount,
+  onOpenProfile,
   onClose,
   onNewGroup,
 }: ConnectPanelProps) {
@@ -152,6 +156,7 @@ export function ConnectPanel({
           query={debouncedQuery.trim()}
           pendingAccountId={pendingAccountId}
           onPickAccount={onPickAccount}
+          onOpenProfile={onOpenProfile}
         />
       ) : (
         <ConversationRows
@@ -171,10 +176,12 @@ function AccountSearchResults({
   query,
   pendingAccountId,
   onPickAccount,
+  onOpenProfile,
 }: {
   query: string;
   pendingAccountId: string | null;
   onPickAccount: (userId: string) => void;
+  onOpenProfile: (userId: string) => void;
 }) {
   const { data, isLoading, isError, error } = useConnectAccountSearch(query, true);
 
@@ -208,34 +215,54 @@ function AccountSearchResults({
   }
   return (
     <div className="flex-1 overflow-y-auto py-1.5" role="listbox" aria-label="نتائج البحث عن الحسابات">
-      <p className="px-3.5 pb-1.5 pt-1 text-[10px] text-slate-500">اختر حساباً لفتح المحادثة المباشرة أو إنشائها</p>
+      <p className="px-3.5 pb-1.5 pt-1 text-[10px] text-slate-500">اختر حساباً لفتح المحادثة المباشرة، أو أيقونة الملف الشخصي لعرض بيانات الحساب</p>
       {accounts.map((account) => (
-        <button
+        <div
           key={account.id}
           role="option"
           aria-selected="false"
-          disabled={pendingAccountId === account.id}
-          onClick={() => onPickAccount(account.id)}
-          className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-right transition-colors hover:bg-slate-800/60 disabled:opacity-60"
+          className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 text-right transition-colors hover:bg-slate-800/60 ${pendingAccountId === account.id ? 'opacity-60' : ''}`}
         >
-          <Avatar className="h-9 w-9 border border-slate-700">
-            {account.photoUrl && (
-              <AvatarImage src={account.photoUrl} alt={account.name ?? 'صورة المستخدم'} />
-            )}
-            <AvatarFallback className="bg-slate-700/60 text-slate-200 text-xs font-bold">
-              {initialsOf(account.name)}
-            </AvatarFallback>
-          </Avatar>
-          <div className="flex-1 min-w-0">
-            <p className="text-sm text-slate-200 truncate">{account.name ?? 'مستخدم'}</p>
-            {pendingAccountId === account.id && (
-              <p className="text-[11px] text-emerald-400 flex items-center gap-1">
-                <Loader2 className="w-3 h-3 animate-spin inline" /> جارٍ فتح المحادثة...
-              </p>
-            )}
-          </div>
-          <MessagesSquare className="w-4 h-4 text-slate-500 shrink-0" />
-        </button>
+          {/* Main action — the EXISTING select-to-open-or-create direct
+              conversation contract (unchanged). */}
+          <button
+            type="button"
+            disabled={pendingAccountId === account.id}
+            onClick={() => onPickAccount(account.id)}
+            className="flex items-center gap-2.5 flex-1 min-w-0 text-right focus-visible:outline-2 focus-visible:outline-emerald-400"
+            aria-label={`بدء محادثة مع ${account.name ?? 'المستخدم'}`}
+          >
+            <Avatar className="h-9 w-9 border border-slate-700 shrink-0">
+              {account.photoUrl && (
+                <AvatarImage src={account.photoUrl} alt={account.name ?? 'صورة المستخدم'} />
+              )}
+              <AvatarFallback className="bg-slate-700/60 text-slate-200 text-xs font-bold">
+                {initialsOf(account.name)}
+              </AvatarFallback>
+            </Avatar>
+            <div className="flex-1 min-w-0">
+              <p className="text-sm text-slate-200 truncate">{account.name ?? 'مستخدم'}</p>
+              {pendingAccountId === account.id && (
+                <p className="text-[11px] text-emerald-400 flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin inline" /> جارٍ فتح المحادثة...
+                </p>
+              )}
+            </div>
+            <MessagesSquare className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
+          </button>
+          {/* §USER-PROFILES — the SEPARATE profile affordance: opens the
+              permission-filtered profile overlay. Profile viewing NEVER
+              creates a conversation. */}
+          <button
+            type="button"
+            onClick={() => onOpenProfile(account.id)}
+            className="rounded-md p-1.5 text-slate-400 hover:text-emerald-400 hover:bg-slate-800/80 transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-emerald-400"
+            aria-label={`عرض الملف الشخصي لـ ${account.name ?? 'المستخدم'}`}
+            title="عرض الملف الشخصي"
+          >
+            <UserCircle2 className="w-4 h-4" />
+          </button>
+        </div>
       ))}
     </div>
   );

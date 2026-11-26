@@ -73,8 +73,11 @@ export async function POST(
       entityType: 'userPhoto',
       entityId: id,
       monthKey: null,
-      before: { photoURL: user.photoURL ?? null },
-      after: { photoURL },
+      // §AUDIT-NO-IMAGE-PAYLOAD — the audit record NEVER carries the
+      // image bytes / data: URL: only whether an image existed before
+      // and after the operation (identity metadata only).
+      before: { photoExisted: Boolean(user.photoURL) },
+      after: { photoExisted: true },
       details: `تحديث صورة المستخدم ${user.name ?? id}`,
     });
 
@@ -101,6 +104,21 @@ export async function DELETE(
       return NextResponse.json({ error: 'المستخدم غير موجود' }, { status: 404 });
     }
     await updateRecord('users', id, { photoURL: null });
+
+    // §AUDIT-NO-IMAGE-PAYLOAD — deletion is audit-logged like the self
+    // and manager photo routes: existence flags only, never the image.
+    const actor = await resolveActor(check.user?.id);
+    await writeConfigAudit({
+      actorId: actor.id,
+      actorName: actor.name,
+      action: 'update',
+      entityType: 'userPhoto',
+      entityId: id,
+      monthKey: null,
+      before: { photoExisted: Boolean(user.photoURL) },
+      after: { photoExisted: false },
+      details: `حذف صورة المستخدم ${user.name ?? id}`,
+    });
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('Delete user photo error:', error);
