@@ -13,6 +13,7 @@ import { usePermissions } from '@/hooks/usePermissions';
 import { APP_PAGES } from '@/config/permissions';
 import { AppShell } from '@/components/shell/AppShell';
 import LoginPage from '@/components/pages/LoginPage';
+import StandardsPage from '@/components/pages/standards/StandardsPage';
 import { ShieldX } from 'lucide-react';
 import { useMarkSeen } from '@/hooks/use-unseen';
 import { QueryCacheIdentityGate } from '@/lib/cache/cache-identity';
@@ -178,6 +179,7 @@ function renderPage(currentPage: string): React.ReactNode {
     case 'capa':             return <CAPAPage             key="capa" />;
     case 'complaints':       return <ComplaintsPage       key="complaints" />;
     case 'knowledgeBase':    return <KnowledgeBasePage    key="knowledgeBase" />;
+    case 'standards':        return <StandardsPage        key="standards" />;
     case 'riskCenter':       return <RiskCenterPage       key="riskCenter" />;
     case 'operationsCenter': return <OperationsCenterPage key="operationsCenter" />;
     // §NOTIFICATIONS-V2: no 'notifications' case — the standalone page

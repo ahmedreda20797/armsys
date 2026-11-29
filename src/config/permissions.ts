@@ -230,6 +230,13 @@ export const APP_PAGES: PageConfig[] = [
   //    default: explicitly granted per role preset below, 'none' for
   //    the generic role (see the organization-page doctrine).
   { id: 'kpiReports', title: 'تقارير KPI', description: 'تقارير أداء الجودة — شهري، MTD، تاريخي، وتحليلي', titleEn: 'KPI Reports', descriptionEn: 'Quality performance reports — monthly, MTD, historical, and analytical', icon: 'FileBarChart', permissionKey: 'kpiReports', availableActions: ['export'], groupId: 'quality_ctrl' },
+  // ── Phase 3A — Standards & Compliance ──
+  // One page for the whole module; the WORKFLOW authorization is
+  // action-granular: library management, configuration (scope/SoA),
+  // assessment create/edit, review, approval, evidence submission and
+  // verification, audit management, executive export. Server routes
+  // enforce every action (UI hiding is never authorization).
+  { id: 'standards', title: 'المعايير والامتثال', description: 'مكتبة المعايير وتقييم الفجوات والأدلة وخطط التنفيذ والتدقيق الداخلي (ISO 9001 / ISO 27001)', titleEn: 'Standards & Compliance', descriptionEn: 'Standards library, gap assessments, evidence, roadmaps, and internal audits (ISO 9001 / ISO 27001)', icon: 'Scale', permissionKey: 'standards', availableActions: ['create', 'update', 'delete', 'approve', 'manage', 'configure', 'upload', 'export'], groupId: 'quality_ctrl' },
   { id: 'qualityAuditLog', title: 'سجل مراجعة الجودة', description: 'أثر التدقيق الكامل لعمليات الجودة (من أضاف ومن اعتمد)', titleEn: 'Quality Audit Log', descriptionEn: 'The complete audit trail of quality operations', icon: 'ScrollText', permissionKey: 'qualityAuditLog', availableActions: [], groupId: 'quality_ctrl' },
   // ── Smart Quality Report (Phase 4): a READ-ONLY presentation layer
   //    over the existing Performance Intelligence dataset. Mounts
@@ -365,6 +372,7 @@ export const HR_PERMISSIONS: PermissionsMap = {
   // ('read' page gate; conversation membership is the real boundary).
   connect: 'read',
   capa: 'none',
+  standards: 'read',
   complaints: 'none',
   knowledgeBase: 'none',
   riskCenter: 'none',
@@ -428,6 +436,7 @@ export const MANAGER_PERMISSIONS: PermissionsMap = {
   // ('read' page gate; conversation membership is the real boundary).
   connect: 'read',
   capa: 'read',
+  standards: { level: 'edit', actions: { approve: true, export: true } },
   complaints: makeEditWithActions(['create', 'update', 'delete']),
   knowledgeBase: 'read',
   riskCenter: 'read',
@@ -490,6 +499,7 @@ export const QUALITY_PERMISSIONS: PermissionsMap = {
   // ('read' page gate; conversation membership is the real boundary).
   connect: 'read',
   capa: makeEditWithActions(['create', 'update', 'delete']),
+  standards: makeEditWithActions(['create', 'update', 'delete', 'approve', 'manage', 'configure', 'upload', 'export']),
   complaints: makeEditWithActions(['create', 'update', 'delete']),
   knowledgeBase: makeEditWithActions(['create', 'update', 'delete']),
   riskCenter: makeEditWithActions([]),
@@ -550,6 +560,7 @@ export const DEFAULT_PERMISSIONS: PermissionsMap = {
   // ('read' page gate; conversation membership is the real boundary).
   connect: 'read',
   capa: 'read',
+  standards: 'read',
   complaints: 'read',
   knowledgeBase: 'none',
   riskCenter: 'read',
