@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useCallback, useState } from 'react';
+import React, { useEffect, useCallback, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Sidebar } from './Sidebar';
@@ -8,6 +8,7 @@ import { Header } from './Header';
 import { useAppStore } from '@/lib/store';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePermissions } from '@/hooks/usePermissions';
+import { useOverlayModal } from '@/hooks/use-overlay-modal';
 import { useTheme } from 'next-themes';
 import { logPageVisit } from '@/lib/activity-logger';
 import { PrintReportHost } from '@/components/print/PrintReportDocument';
@@ -33,9 +34,23 @@ interface AppLayoutProps {
   children: React.ReactNode;
 }
 
+// §OVERLAY-FIX (Global Fix · Part 1) — the page wrapper used to carry a
+// residual `filter: blur(0px)` after its entrance animation (framer
+// writes every non-transform target straight to the style attribute and
+// never resets it). A non-`none` filter creates a CSS stacking context
+// AND a containing block for fixed-position descendants, so every
+// NON-portaled page overlay (workflow-designer drawers, settings
+// drawer, visual-builder modals, command palette…) was trapped: its
+// fixed backdrop covered only the page column while the sticky header
+// (z-30) and sidebar stayed outside the trap — fully clickable, which
+// let background navigation fire "behind" an open overlay.
+// `transitionEnd: { filter: 'none' }` clears the filter the moment the
+// entrance completes: the blur effect still plays, the trap does not
+// exist at rest. (Radix-dialog portals were never affected — they
+// mount at body level, outside this wrapper.)
 const pageVariants = {
   initial: { opacity: 0, y: 16, filter: 'blur(4px)' },
-  animate: { opacity: 1, y: 0, filter: 'blur(0px)' },
+  animate: { opacity: 1, y: 0, filter: 'blur(0px)', transitionEnd: { filter: 'none' } },
   exit: { opacity: 0, y: -12, filter: 'blur(2px)' },
 };
 
@@ -95,16 +110,15 @@ export function AppLayout({ children }: AppLayoutProps) {
     logPageVisit(currentPage);
   }, [currentPage, refreshUser]);
 
-  // Close overlay on Escape
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && employee360Open) {
-        closeEmployee360();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [employee360Open, closeEmployee360]);
+  // Close overlay on Escape — the shared overlay-modal contract owns
+  // Escape + the focus trap + scroll lock for the Employee 360 panel;
+  // the legacy window-level listener below is superseded by the hook.
+  const employee360PanelRef = useRef<HTMLDivElement | null>(null);
+  useOverlayModal({
+    active: employee360Open && !!employee360Id,
+    containerRef: employee360PanelRef,
+    onEscape: closeEmployee360,
+  });
 
   return (
     <div className="min-h-screen bg-slate-950" data-print-hide>
@@ -206,13 +220,21 @@ export function AppLayout({ children }: AppLayoutProps) {
           />
           {/* Cinematic Panel — §EMPLOYEE360-COMPOSITION: the panel hugs
               the content (no wide empty background strip on desktop),
-              anchored to the right edge. */}
+              anchored to the right edge. §OVERLAY-FIX — a real modal
+              surface: role="dialog" + aria-modal + the shared
+              useOverlayModal contract (scroll lock, focus trap,
+              Escape, focus restore). */}
           <motion.div
             key="e360-panel"
+            ref={employee360PanelRef}
             variants={panelVariants}
             initial="hidden"
             animate="visible"
-            className="e360-print-host fixed inset-y-0 right-0 z-[60] w-full lg:w-[88%] xl:w-[76%] 2xl:w-[68%] bg-background shadow-2xl shadow-black/40 border-s border-border overflow-y-auto"
+            role="dialog"
+            aria-modal="true"
+            aria-label="ملف الموظف"
+            tabIndex={-1}
+            className="e360-print-host fixed inset-y-0 right-0 z-[60] w-full lg:w-[88%] xl:w-[76%] 2xl:w-[68%] bg-background shadow-2xl shadow-black/40 border-s border-border overflow-y-auto outline-none"
           >
             {/* Subtle top glow accent line */}
             <div className="absolute top-0 inset-x-0 h-[2px] bg-linear-to-l from-transparent via-brand-500/60 to-transparent" />

@@ -71,6 +71,41 @@ export interface ReportViewProps {
    * the hint text and the chevron behave identically.
    */
   expandTriggerColumns?: ReadonlyArray<string>;
+  /**
+   * §REPORT-ANALYTICS (Global Fix · Part 3) — OPT-IN analytical
+   * sections rendered between the summary cards and the records
+   * table. Receives the runner-built payload verbatim.
+   */
+  renderAnalytics?: (analytics: Record<string, unknown>) => React.ReactNode;
+  /**
+   * §REPORT-ANALYTICS — OPT-IN print override: builds the clean A4
+   * document model from the CURRENT response (analytics sections +
+   * records) instead of the default columns-only model.
+   */
+  printModelBuilder?: (
+    response: ReportRunResponseLike,
+    definitionName: string,
+    definitionDescription: string,
+    visibleColumns: ReadonlyArray<{ key: string; label: string }>,
+  ) => PrintReportModelLike | null;
+}
+
+/** Minimal structural type so the props don't need the concrete generics. */
+interface ReportRunResponseLike {
+  meta: { period: string; generatedAt: string };
+  rows: Row[];
+  summary: Record<string, number>;
+  analytics?: Record<string, unknown>;
+}
+
+interface PrintReportModelLike {
+  title: string;
+  subject?: string;
+  period?: string;
+  generatedAt?: string;
+  stats?: Array<{ label: string; value: string | number; hint?: string }>;
+  sections: unknown[];
+  footerNote?: string;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -221,7 +256,7 @@ export function ReportEmptyState({ label }: { label?: string }) {
 //  ReportView
 // ─────────────────────────────────────────────────────────────
 
-export function ReportView({ reportId, renderCell, renderExpanded, expandTriggerColumns, insufficientBelow }: ReportViewProps) {
+export function ReportView({ reportId, renderCell, renderExpanded, expandTriggerColumns, insufficientBelow, renderAnalytics, printModelBuilder }: ReportViewProps) {
   const { definition, isLoading: defLoading } = useReportDefinition(reportId);
   const { locale } = useLanguage();
   const { data: employees } = useEmployees();
@@ -324,8 +359,19 @@ export function ReportView({ reportId, renderCell, renderExpanded, expandTrigger
 
   // §PRINT — push the CURRENT result set into the shared clean A4
   // report document (no live-UI printing, no navigation chrome).
+  // §REPORT-ANALYTICS — a report may override the model builder to
+  // compose its analytical sections into the printed document.
   const handlePrint = () => {
     if (!definition || !response?.rows) return;
+    if (printModelBuilder) {
+      const model = printModelBuilder(response as never, definition.name, definition.description, definition.visibleColumns);
+      if (model) {
+        openPrintReport(model as never);
+        return;
+      }
+      // null = the builder declined (e.g. no analytics payload) — fall
+      // through to the default columns-only model below.
+    }
     const columns = definition.visibleColumns;
     openPrintReport(tableToPrintModel({
       title: definition.name,
@@ -582,6 +628,8 @@ export function ReportView({ reportId, renderCell, renderExpanded, expandTrigger
                 <T>بيانات غير كافية للتحليل — الأرقام المعروضة مازالت مستدلة من السجلات الفعلية ولكنها لا تكفي لاستنتاج أنماط.</T>
               </div>
             )}
+          {/* §REPORT-ANALYTICS — runner-built analytical sections. */}
+          {renderAnalytics && response.analytics && renderAnalytics(response.analytics)}
           <div className="text-[11px] text-slate-500 print:text-slate-600">
             <T>الفترة: </T>{formatMonthKey(response.meta.period, locale)} · <T>عدد الصفوف: </T>{formatNumber(response.rows.length, { locale })} · <T>تاريخ الإنشاء: </T>{formatDateTime(response.meta.generatedAt, locale)}
           </div>

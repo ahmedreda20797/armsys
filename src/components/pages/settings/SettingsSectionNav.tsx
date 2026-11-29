@@ -1,5 +1,6 @@
 'use client';
 
+import { useOverlayModal } from '@/hooks/use-overlay-modal';
 // ═══════════════════════════════════════════════════════════════
 //  SettingsSectionNav — §SETTINGS-CENTER the compact internal
 //  section navigation of the Settings workspace.
@@ -21,7 +22,7 @@
 //  where they were (SettingsPage + qnalys-history).
 // ═══════════════════════════════════════════════════════════════
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { ListTree, X } from 'lucide-react';
 import { useIsDesktop } from '@/hooks/use-mobile';
@@ -50,6 +51,11 @@ export function SettingsSectionNav({
   const isDesktop = useIsDesktop();
   const [panelOpen, setPanelOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+
+  // §OVERLAY-FIX — the mobile drawer is a real modal: scroll lock,
+  // focus trap, Escape and focus restore through the shared contract.
+  const drawerRef = useRef<HTMLElement | null>(null);
+  useOverlayModal({ active: drawerOpen, containerRef: drawerRef, onEscape: () => setDrawerOpen(false) });
 
   const active = sections.find((s) => s.id === activeId) ?? sections[0];
 
@@ -211,11 +217,15 @@ export function SettingsSectionNav({
       )}
       {drawerOpen && (
         <motion.aside
+          ref={drawerRef}
           initial={{ x: dir === 'rtl' ? '100%' : '-100%' }}
           animate={{ x: 0, transition: { duration: 0.24, ease: [0.4, 0, 0.2, 1] } }}
-          className="fixed inset-y-0 start-0 z-50 w-72 max-w-[85vw] shadow-2xl lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          tabIndex={-1}
+          className="fixed inset-y-0 start-0 z-50 w-72 max-w-[85vw] shadow-2xl lg:hidden outline-none"
           aria-label="أقسام الإعدادات"
-        >
+          >
           <div className="flex h-full flex-col bg-slate-900 text-white">
             <div className="flex items-center justify-between border-b border-slate-700/50 px-4 py-3">
               <p className="text-xs font-bold text-slate-200">

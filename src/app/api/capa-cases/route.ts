@@ -27,8 +27,25 @@ export async function GET(request: NextRequest) {
     const issueCategory = searchParams.get('issueCategory');
     const employeeId = searchParams.get('employeeId');
     const search = searchParams.get('search');
-    const limit = parseInt(searchParams.get('limit') || '100', 10);
-    const offset = parseInt(searchParams.get('offset') || '0', 10);
+    // §PAGINATION-UNIFIED (Global Fix · Part 2) — page/pageSize aliases
+    // over limit/offset: same server contract, Travel-style call shape.
+    // Numeric pageSize clamps to a 100-record maximum; 'all' resolves to
+    // a hard 1,000 safety cap over the caller's FILTERED scope (never an
+    // unlimited browser load). Legacy limit/offset callers are honored
+    // verbatim (their window semantics are unchanged).
+    const pageParam = parseInt(searchParams.get('page') || '1', 10);
+    const pageSizeParam = searchParams.get('pageSize');
+    const allMode = pageSizeParam === 'all';
+    const requestedLimit = allMode ? 1000 : Math.min(100, Math.max(10, parseInt(pageSizeParam || '100', 10) || 100));
+    const requestedPage = Math.max(1, Math.trunc(pageParam) || 1);
+    const legacyLimit = parseInt(searchParams.get('limit') || '', 10);
+    const legacyOffset = parseInt(searchParams.get('offset') || '', 10);
+    const usesLegacyWindow = Number.isFinite(legacyLimit) || Number.isFinite(legacyOffset);
+    const limit = usesLegacyWindow && Number.isFinite(legacyLimit) ? legacyLimit : requestedLimit;
+    const offset = usesLegacyWindow
+      ? (Number.isFinite(legacyOffset) ? legacyOffset : 0)
+      : (requestedPage - 1) * limit;
+    const tab = searchParams.get('tab');
 
     let records = await getAll<CAPACase>('capaCases');
 
@@ -66,9 +83,33 @@ export async function GET(request: NextRequest) {
     // Sort by createdAt descending
     records.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
-    // Calculate overdue and SLA info — canonical capaMetrics
     const nowDate = new Date();
-    const enriched = records.map((r) => {
+
+    // ── §PAGINATION-UNIFIED — meta.stats over the FULL filtered set
+    // (before the tab slice and pagination): the stat cards describe
+    // the filtered population, not the returned page.
+    const inProgressStatuses = ['investigation', 'root_cause_analysis', 'corrective_action', 'preventive_action'];
+    const stats = {
+      total: records.length,
+      open: records.filter((r) => r.status === 'open').length,
+      inProgress: records.filter((r) => inProgressStatuses.includes(r.status)).length,
+      overdue: records.filter((r) => isOverdueCAPA(r, nowDate)).length,
+      critical: records.filter((r) => r.priority === 'critical' && r.status !== 'closed' && r.status !== 'rejected').length,
+      reopened: records.filter((r) => r.status === 'reopened').length,
+    };
+
+    // ── §PAGINATION-UNIFIED — the operational TAB slice (after filters,
+    // before enrichment/pagination; derived predicates come from the
+    // canonical capaMetrics — never re-implemented here).
+    let tabRecords = records;
+    if (tab === 'overdue') tabRecords = records.filter((r) => isOverdueCAPA(r, nowDate));
+    else if (tab === 'verification') tabRecords = records.filter((r) => r.status === 'verification');
+    else if (tab === 'critical') tabRecords = records.filter((r) => r.priority === 'critical' && r.status !== 'closed');
+    else if (tab === 'reopened') tabRecords = records.filter((r) => r.status === 'reopened');
+    else if (tab && tab !== 'all') tabRecords = records.filter((r) => r.status === tab);
+
+    // Calculate overdue and SLA info — canonical capaMetrics
+    const enriched = tabRecords.map((r) => {
       const overdue = isOverdueCAPA(r, nowDate);
       const overdueDays = capaOverdueDays(r, nowDate);
       // daysRemaining only meaningful for active cases
@@ -82,13 +123,26 @@ export async function GET(request: NextRequest) {
     });
 
     // Pagination
-    const paginated = enriched.slice(offset, offset + limit);
+    const totalFiltered = enriched.length;
+    const totalPages = Math.max(1, Math.ceil(totalFiltered / Math.max(1, limit)));
+    const safePage = Math.min(requestedPage, totalPages);
+    const startIdx = Math.max(0, offset);
+    const paginated = enriched.slice(startIdx, startIdx + limit);
 
     return NextResponse.json({
       data: paginated,
-      total: enriched.length,
+      total: totalFiltered,
       limit,
-      offset,
+      offset: startIdx,
+      // §PAGINATION-UNIFIED — Travel-style pagination meta + the
+      // filtered-population stats for the page's stat cards.
+      pagination: {
+        page: usesLegacyWindow ? Math.floor(startIdx / Math.max(1, limit)) + 1 : safePage,
+        pageSize: limit,
+        total: totalFiltered,
+        totalPages,
+      },
+      stats,
     });
   } catch (error) {
     console.error('[GET /api/capa-cases] Error:', error);

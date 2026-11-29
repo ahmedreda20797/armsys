@@ -322,6 +322,14 @@ export interface ReportRunnerResult<TRow = Record<string, unknown>> {
   summary: Record<string, number>;
   hasData: boolean;
   dataMode: ReportDataModeInfo;
+  /**
+   * §REPORT-ANALYTICS — optional structured analytical payload beyond
+   * rows+summary (executive dashboard, distributions, insights…).
+   * Flows through the run envelope VERBATIM; a report without
+   * analytics omits it. The server builds it; the client never
+   * re-derives report conclusions from rows.
+   */
+  analytics?: Record<string, unknown>;
 }
 
 /** Predictable per-execution metadata header (spec §22). */
@@ -353,4 +361,6 @@ export interface ReportRunResponse<TRow = Record<string, unknown>> {
   /** Aggregate totals keyed by ReportMetricSpec.metricId. */
   summary: Record<string, number>;
   scope: ReportScopeInfo;
+  /** §REPORT-ANALYTICS — runner-built analytical payload (optional). */
+  analytics?: Record<string, unknown>;
 }

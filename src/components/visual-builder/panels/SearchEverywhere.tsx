@@ -6,6 +6,7 @@
  */
 
 import React, { memo, useState, useMemo, useEffect, useRef } from 'react';
+import { useOverlayModal } from '@/hooks/use-overlay-modal';
 import {
   Search, Workflow, Hash, Variable as VarIcon, GitBranch, Zap,
   FileText, Clock, X,
@@ -113,12 +114,23 @@ export const SearchEverywhere = memo(function SearchEverywhere({
     return () => window.removeEventListener('keydown', handler);
   }, [open, results, activeIdx]);
 
+  // §OVERLAY-FIX — shared modality contract: scroll lock, focus
+  // trap, Escape, focus restore (Radix-equivalent behavior for
+  // this custom overlay).
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useOverlayModal({ active: open, containerRef: dialogRef, onEscape: onClose, initialFocusRef: inputRef });
+
   if (!open) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center pt-[15vh] bg-black/60 backdrop-blur-sm" onClick={onClose}>
       <div
-        className="w-full max-w-xl bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl overflow-hidden"
+        ref={dialogRef}
+
+        role="dialog"
+        aria-modal="true"
+        tabIndex={-1}
+        className="w-full max-w-xl bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl overflow-hidden outline-none"
         onClick={(e) => e.stopPropagation()}
        
       >

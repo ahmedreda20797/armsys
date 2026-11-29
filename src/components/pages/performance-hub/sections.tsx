@@ -241,9 +241,15 @@ function SignalList({ title, items, tone, emptyText }: {
       {items.length === 0 ? (
         <p className="text-[11px] text-slate-500">{emptyText}</p>
       ) : (
+        // §REACT-KEY — the signal key names the SIGNAL TYPE (label-template
+        // identity); one type can legitimately recur per category with equal
+        // values (two concern categories both at occurrences:2 produced the
+        // duplicate-key console error). The sentence (which embeds the
+        // category label) discriminates per item; the index tiebreaks exact
+        // duplicates. 
         <ul className="space-y-1.5">
-          {items.map((item) => (
-            <li key={item.key + (item.values ? JSON.stringify(item.values) : '')} className="text-[11px] text-slate-300 flex gap-1.5">
+          {items.map((item, i) => (
+            <li key={`${item.key}|${item.sentence}|${JSON.stringify(item.values ?? {})}|${i}`} className="text-[11px] text-slate-300 flex gap-1.5">
               <span className={tone === 'positive' ? 'text-emerald-400' : 'text-amber-400'} aria-hidden="true">{tone === 'positive' ? '✓' : '⚠'}</span>
               <span>{item.sentence}</span>
             </li>

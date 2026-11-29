@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createId } from '@paralleldrive/cuid2';
-import { getAll, withEmployee, sortByDateField, createRecordWithId, getById } from '@/lib/db';
+import { getAll, withEmployee, createRecordWithId, getById, updateRecord } from '@/lib/db';
 import { requireAuth, verifyPermission } from '@/lib/verify-permission';
 import { asScopeViewer, employeeInScope, authScopeViewer, filterRowsByEmployeeScope, resolveEmployeeScopeFromDb } from '@/lib/scope/server';
-import { computeRisk, isOverdueFollowUp, isDueToday, partitionFollowUpAttention } from '@/lib/metrics';
-import type { FollowUpLike } from '@/lib/metrics';
+import { computeRisk, isOverdueFollowUp, isDueToday, isResolutionStatus } from '@/lib/metrics';
 import { createSmartNotification } from '@/lib/rules-engine';
 import { dispatchAutomationEvent } from '@/lib/automation/event-bridge';
 import { assertSimpleValueIsActive } from '@/lib/master-data/simple-lists';
@@ -22,6 +21,14 @@ import type { EvidenceItem } from '@/types';
 
 const SCORE_MAP: Record<string, number> = { low: 1, medium: 3, high: 5, critical: 10 };
 const ACTIVE_FOLLOWUP_STATUSES = ['open', 'under_review', 'under_follow_up'] as const;
+
+/**
+ * §PAGINATION-ALL — the hard server-side safety cap for the `all`
+ * page size. The response is always the PERIOD-FILTERED authorized
+ * set (a month by default), so this bounds a bounded population; if a
+ * period exceeds the cap, ordinary pagination continues at this size.
+ */
+const FOLLOW_UPS_ALL_PAGE_SIZE = 1000;
 
 async function getUsernameById(userId: string): Promise<string> {
   const user = await getById('users', userId);
@@ -91,16 +98,16 @@ export async function GET(request: NextRequest) {
     const scopeCtx = await resolveEmployeeScopeFromDb(authScopeViewer(auth), undefined, auth.permissions);
     records = filterRowsByEmployeeScope(records as Array<{ employeeId?: string | null }>, scopeCtx);
 
-    // The authorized population — the attention set below is derived
-    // from it (no month window), the period-bounded list from
-    // `records` after the restriction.
-    const scopedRecords = records;
-
     // ── PERIOD RESTRICTION (after scope, before any other filter) ──
     // Membership uses the canonical record `date` (YYYY-MM-DD day key
     // → pure string comparison against the month bounds; no UTC
     // arithmetic). Due/overdue logic is NOT part of this window —
-    // nextFollowUpDate drives the attention set below, untouched.
+    // the overdue/due-today push-down filters below still run through
+    // the canonical predicates, period-scoped; the cross-month
+    // attention POPULATION is Home's surface (/api/home/stats computes
+    // it from its own reads) — this response no longer ships it
+    // (§UNIFIED-NOTIFICATIONS-CLEANUP: the per-page alert bar is gone,
+    // so ~360 full records are no longer serialized on every request).
     if (hasExplicitRange) {
       if (startDate) records = records.filter((r: any) => r.date >= startDate);
       if (endDate) records = records.filter((r: any) => r.date <= endDate);
@@ -109,24 +116,6 @@ export async function GET(request: NextRequest) {
       records = records.filter((r: any) => r.date >= start && r.date < endExclusive);
     }
 
-    // ── ATTENTION SET (§PERF-FOLLOWUPS) ──
-    // The AttentionPanel must keep showing the REAL overdue / due-today
-    // population across ALL months (Home's cards count this same set),
-    // so it is computed over the SAME authorized (scope-filtered)
-    // dataset with the CANONICAL rules — one request, one data source,
-    // no second fetch, no month window.
-    // §P1-FIX — ONE pass instead of two. This scan touches every row of
-    // the table on every page request and was the single largest
-    // remaining per-request cost (~24 of ~45 ms at 20k rows): each due
-    // date was parsed twice and "start of today" recomputed per row.
-    // partitionFollowUpAttention is the canonical module's own
-    // single-pass composition of the SAME two predicates (equivalence
-    // pinned by equivalence-followup-attention.test.ts).
-    const attentionNow = new Date();
-    const attention = partitionFollowUpAttention(scopedRecords as FollowUpLike[], attentionNow);
-    const attentionOverdue = sortByDateField(attention.overdue, 'nextFollowUpDate', 'asc');
-    const attentionDueToday = attention.dueToday;
-
     if (employeeId) records = records.filter((r: any) => r.employeeId === employeeId);
     if (status) records = records.filter((r: any) => r.status === status);
     if (type) records = records.filter((r: any) => r.followUpType === type);
@@ -134,8 +123,6 @@ export async function GET(request: NextRequest) {
     if (responsiblePerson) records = records.filter((r: any) => r.responsiblePerson === responsiblePerson);
     if (department) records = records.filter((r: any) => r.department === department);
     if (followedBy) records = records.filter((r: any) => r.createdById === followedBy);
-    // §P1-FIX — canonical attention push-down (before pagination; the
-    // SAME predicates the dashboard and the attention panel count).
     if (overdueOnlyParam) records = records.filter((r: any) => isOverdueFollowUp(r));
     if (dueTodayOnlyParam) records = records.filter((r: any) => isDueToday(r));
     // §P1-FIX — server-side search across the stored text fields the
@@ -200,8 +187,7 @@ export async function GET(request: NextRequest) {
     if (process.env.NODE_ENV !== 'production') {
       console.info(
         `[follow-ups] period=${hasExplicitRange ? `${startDate ?? ''}..${endDate ?? ''}` : month} `
-        + `scoped=${scopedRecords.length} total=${records.length} `
-        + `attention(overdue=${attentionOverdue.length},dueToday=${attentionDueToday.length}) ${durationMs}ms`,
+        + `total=${records.length} ${durationMs}ms`,
       );
     }
 
@@ -210,16 +196,27 @@ export async function GET(request: NextRequest) {
     //    (`page` had to be sent) and the real page never sent it for
     //    page 1 — so the initial load silently returned the ENTIRE
     //    period. Now EVERY response is one bounded slice of the sorted,
-    //    filtered set: default page=1, pageSize=50, hard cap 50. There
-    //    is deliberately NO "return everything" escape hatch.
+    //    filtered set: default page=1, pageSize=50, hard cap 50.
     //      • `highlight=<recordId>` returns the page CONTAINING that
     //        record (deep-link parity under pagination);
-    //      • risk scores, the attention set and meta.stats are computed
-    //        over the FULL authorized filtered set — pagination bounds
-    //        the record slice, never the aggregates.
+    //      • risk scores and meta.stats are computed over the FULL
+    //        authorized filtered set — pagination bounds the record
+    //        slice, never the aggregates.
+    //    §PAGINATION-ALL (Global Fix · Part 2) — the ONE deliberate,
+    //    SAFE exception: `pageSize=all` requests the whole FILTERED
+    //    PERIOD (never the whole table — the period restriction above
+    //    still bounds the set) at a hard safety cap of
+    //    FOLLOW_UPS_ALL_PAGE_SIZE records. It is still ordinary
+    //    server-side pagination: if the period holds more records than
+    //    the cap, the response is the first slice and meta.totalPages
+    //    > 1 — the user pages through the remainder at the same size.
+    //    No unlimited browser load exists at any page size.
     const pageParam = Number(searchParams.get('page') ?? 1);
+    const allMode = searchParams.get('pageSize') === 'all';
     const sizeParam = Number(searchParams.get('pageSize') ?? 50);
-    const pageSize = Math.min(50, Math.max(10, Math.trunc(sizeParam) || 50));
+    const pageSize = allMode
+      ? FOLLOW_UPS_ALL_PAGE_SIZE
+      : Math.min(50, Math.max(10, Math.trunc(sizeParam) || 50));
     const total = records.length;
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
     let pageNumber = Math.min(Math.max(1, Math.trunc(pageParam) || 1), totalPages);
@@ -276,7 +273,6 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       data,
       employeeRiskScores: Object.fromEntries(empRiskMap),
-      attention: { overdue: attentionOverdue, dueToday: attentionDueToday },
       meta: {
         month: hasExplicitRange ? null : month,
         count: total,
@@ -451,6 +447,22 @@ export async function POST(request: NextRequest) {
         void deleteEvidenceObjects(evidenceImageItems(promotedItems).map((i) => i.image!.storagePath));
       }
       throw error;
+    }
+
+    // §FOLLOW-UP-RESOLUTION — a record CREATED directly in a resolution
+    // status was closed the moment it entered the system: the server
+    // stamps closedAt = the record's OWN createdAt (deterministic,
+    // duration exactly 0, never clock-skewed ahead of the creation
+    // instant the write path assigned). Never fabricated for open or
+    // cancelled records.
+    if (isResolutionStatus(status || 'open')) {
+      try {
+        followUp = await updateRecord('followUps', (followUp as { id: string }).id, {
+          closedAt: (followUp as { createdAt: string }).createdAt,
+        }) ?? followUp;
+      } catch (stampError) {
+        console.error('Stamp closedAt on create error:', stampError);
+      }
     }
 
     // ═══ Create notifications (using AppNotification schema) ═══

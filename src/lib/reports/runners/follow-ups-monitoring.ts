@@ -138,5 +138,15 @@ export async function runFollowUpsMonitoringReport(
     scopeLabel: resolved.period.label,
     source: FOLLOW_UPS_SOURCE,
   };
-  return { rows: reportRows, summary, hasData: reportRows.length > 0, dataMode };
+  // §REPORT-ANALYTICS — the monitoring payload (basis banner, coverage,
+  // activity series, distributions, recurring groups) travels verbatim
+  // so the workspace renders monitoring-process analytics without a
+  // second data path.
+  return {
+    rows: reportRows,
+    summary,
+    hasData: reportRows.length > 0,
+    dataMode,
+    analytics: analytics as unknown as Record<string, unknown>,
+  };
 }

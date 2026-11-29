@@ -8,7 +8,8 @@
 //    • employeeId = the MONITORED subject (risk + analytics attribution)
 //    • createdById = the MONITORING actor (quality team) — server-
 //      derived on write, never client-supplied
-//    • pagination never shrinks the attention set or the totals
+//    • pagination never shrinks the totals; §UNIFIED-NOTIFICATIONS-
+//      CLEANUP: the response carries NO attention envelope any more
 //    • analytics coverage denominator = the AUTHORIZED population
 //  Integration style: REAL route handlers over the m01 in-memory db
 //  with REAL JWTs — no network.
@@ -200,6 +201,48 @@ describe('Phase 3 acceptance — GET /api/follow-ups pagination + filters', () =
     assert.equal(new Set(allIds).size, 60, '60 unique ids across both pages');
   });
 
+  // ── §PAGINATION-ALL (Global Fix · Part 2) ─────────────────────
+
+  it('A2d. pageSize=all resolves the WHOLE filtered period up to the safety cap', async () => {
+    const { body } = await get(`?month=${MONTH}&pageSize=all&page=1`, t.adminToken);
+    assert.equal(body.data.length, 30, 'the whole period (30 records) in one response');
+    assert.equal(body.meta.total, 30);
+    assert.equal(body.meta.totalPages, 1);
+    assert.equal(body.meta.pageSize > 50, true, 'the effective size is the documented all-cap (> 50)');
+    // Meta.stats still describe the full set; the cap did not shrink them.
+    assert.equal(body.meta.stats.total, 30);
+  });
+
+  it('A2e. pageSize=all stays ORDINARY pagination past the safety cap', async () => {
+    // 1,200 in-month records → the all-cap slices them into pages.
+    const rows: Record<string, unknown>[] = [];
+    for (let i = 1; i <= 1200; i++) {
+      rows.push(fu(`f-all-${String(i).padStart(4, '0')}`, { date: `${MONTH}-15`, createdAt: `${MONTH}-01T00:00:00.${String(i % 1000).padStart(3, '0')}Z` }));
+    }
+    setTable('followUps', rows);
+    const p1 = await get(`?month=${MONTH}&pageSize=all&page=1`, t.adminToken);
+    assert.equal(p1.body.data.length, p1.body.meta.pageSize, 'the slice equals the effective cap');
+    assert.equal(p1.body.meta.total, 1200, 'the true filtered total is honest');
+    assert.ok(p1.body.meta.totalPages > 1, 'more pages follow the capped first slice');
+    const p2 = await get(`?month=${MONTH}&pageSize=all&page=2`, t.adminToken);
+    assert.equal(p2.body.data.length, 1200 - p1.body.data.length, 'the remainder arrives on page 2');
+    const ids = new Set([...p1.body.data, ...p2.body.data].map((r: any) => r.id));
+    assert.equal(ids.size, p1.body.data.length + p2.body.data.length, 'no overlap between all-mode pages');
+  });
+
+  it('A2f. pageSize=all is period-bounded AND scope-bounded (never the whole table)', async () => {
+    setTable('followUps', [
+      ...buildTable(),
+      fu('f-aug-all', { date: '2026-08-20' }),
+    ]);
+    const { body } = await get(`?month=${MONTH}&pageSize=all`, t.adminToken);
+    assert.ok(!body.data.some((r: any) => r.id === 'f-aug-all'), 'other-month records never leak into all-mode');
+    assert.equal(body.meta.total, 30);
+    const own = await get(`?month=${MONTH}&pageSize=all`, ownToken);
+    assert.ok(own.body.data.every((r: any) => r.employeeId === 'empA1'), 'scope still bounds all-mode');
+    assert.equal(own.body.meta.total, 25);
+  });
+
   it('A3. pages do not overlap and union to the full set', async () => {
     const p1 = await get(`?month=${MONTH}&page=1&pageSize=10`, t.adminToken);
     const p2 = await get(`?month=${MONTH}&page=2&pageSize=10`, t.adminToken);
@@ -218,18 +261,24 @@ describe('Phase 3 acceptance — GET /api/follow-ups pagination + filters', () =
     assert.deepEqual([...new Set(ids)].sort(), expected, 'pages partition the filtered set exactly');
   });
 
-  it('A4. attention set is NOT shrunk by pagination (cross-month overdue survives)', async () => {
+  it('A4. §UNIFIED-NOTIFICATIONS-CLEANUP — no attention payload; cross-month overdue never leaks into the list', async () => {
     // One overdue record in the PREVIOUS month (outside the period),
-    // still active → must appear in attention.overdue even paginated.
+    // still active. The removed alert bar was its only in-response
+    // reader, so the response no longer carries it OR the attention
+    // envelope at all — the centralized surface for it is
+    // /api/home/stats (Home work queue + TODAY strip).
     setTable('followUps', [
       ...buildTable(),
       fu('f-old-overdue', { date: '2026-08-01', nextFollowUpDate: '2026-08-05' }),
     ]);
     const { body } = await get(`?month=${MONTH}&page=1&pageSize=10`, t.adminToken);
     assert.equal(body.data.length, 10);
-    assert.ok(body.attention.overdue.some((r: any) => r.id === 'f-old-overdue'),
-      'cross-month overdue must survive pagination');
+    assert.equal('attention' in body, false, 'the attention envelope must be gone from the response');
+    assert.ok(!body.data.some((r: any) => r.id === 'f-old-overdue'),
+      'the cross-month overdue record must never leak into the period-bounded list');
     assert.equal(body.meta.total, 30);
+    // The canonical predicates survive where they are still consumed:
+    // the overdue push-down (A11) and Home's own stats route.
   });
 
   it('A5. filters + pagination: consistent filtered totals (actor = monitoring actor)', async () => {
@@ -303,8 +352,9 @@ describe('Phase 3 acceptance — GET /api/follow-ups pagination + filters', () =
     const { body } = await get(`?month=${MONTH}&overdue=1&page=1&pageSize=50`, t.adminToken);
     assert.equal(body.meta.total, 1, 'only the canonical overdue record in the period');
     assert.equal(body.data[0].id, 'f-in-overdue');
-    // The attention payload is NOT filtered — it stays the full population.
-    assert.equal(body.attention.overdue.length, 1);
+    // §UNIFIED-NOTIFICATIONS-CLEANUP — the push-down filters stay; the
+    // attention envelope they used to travel with does not.
+    assert.equal('attention' in body, false);
   });
 
   it('A12. highlight=<id> returns the page CONTAINING that record (deep-link parity)', async () => {

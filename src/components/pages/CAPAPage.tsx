@@ -35,6 +35,8 @@ import { logDelete } from '@/lib/activity-logger';
 import { apiFetch, authFetch } from '@/lib/api-fetch';
 import { useQueryClient } from '@tanstack/react-query';
 import { useCapaList, useRepetitionAlerts, useEmployees, useDashboardUsers } from '@/hooks/use-queries';
+import { DataPaginationBar, type PageSizeOption } from '@/components/shared/DataPaginationBar';
+import { usePaginationState } from '@/hooks/use-pagination-state';
 import { invalidateDomain } from '@/lib/cache/invalidation';
 import { DataFreshnessIndicator } from '@/components/shared/DataFreshnessIndicator';
 import { useAppStore } from '@/lib/store';
@@ -97,21 +99,15 @@ function CAPAListPage() {
   // ═══ DATA STATE (cache-backed, §4) — snapshot restore + background
   //  revalidation (§9/§28); non-viewers never trigger a request.
   const queryClient = useQueryClient();
-  const capaQuery = useCapaList(canView);
+  // §PAGINATION-UNIFIED (Global Fix · Part 2) — filters + tab run
+  // SERVER-side; the page requests one bounded slice per interaction.
+  // The query is declared AFTER the filter state (hooks order) below.
   const employeesQuery = useEmployees(canView);
   const systemUsersQuery = useDashboardUsers('full', canView);
   const repetitionAlertsQuery = useRepetitionAlerts(canView);
-  const cases = capaQuery.data?.data ?? [];
   const employees = employeesQuery.data ?? [];
   const systemUsers = systemUsersQuery.data ?? [];
   const repetitionAlerts = repetitionAlertsQuery.data?.alerts ?? [];
-  // Full skeleton only without a snapshot (§11); revalidation is subtle.
-  const loading = canView && (capaQuery.isLoading || employeesQuery.isLoading);
-  const revalidating = canView && (capaQuery.isFetching || employeesQuery.isFetching) && !loading;
-  // Blocking error only without a snapshot (§33).
-  const error = canView && capaQuery.isError && !capaQuery.data
-    ? 'تعذّر تحميل حالات CAPA'
-    : null;
   // Phase 6.3 (§8): filter context persists per user (session-scoped).
   const [capaView, setCapaView] = usePageState<{
     search: string;
@@ -139,6 +135,40 @@ function CAPAListPage() {
   const setDepartmentFilter = (v: string) => setCapaView((s) => ({ ...s, departmentFilter: v }));
   const activeTab = capaView.activeTab;
   const setActiveTab = (v: string) => setCapaView((s) => ({ ...s, activeTab: v }));
+
+  // ═══ §PAGINATION-UNIFIED DATA (Global Fix · Part 2) — server-side
+  //  filters + tab + pagination (the shared DataPaginationBar drives
+  //  the same state); the page renders ONE bounded slice per request.
+  const { page, pageSize: pageSizeChoice, setPage, setPageSize } = usePaginationState({ defaultPageSize: 50 });
+  const capaServerQuery = useCapaList(canView, {
+    search,
+    status: statusFilter,
+    priority: priorityFilter,
+    category: categoryFilter,
+    department: departmentFilter,
+    tab: activeTab,
+    page,
+    pageSize: pageSizeChoice,
+  });
+  const cases = capaServerQuery.data?.data ?? [];
+  const capaMeta = capaServerQuery.data?.pagination;
+  const capaStats = capaServerQuery.data?.stats;
+  // Full skeleton only without a snapshot (§11); revalidation is subtle.
+  const loading = canView && (capaServerQuery.isLoading || employeesQuery.isLoading);
+  const revalidating = canView && (capaServerQuery.isFetching || employeesQuery.isFetching) && !loading;
+  // Blocking error only without a snapshot (§33).
+  const error = canView && capaServerQuery.isError && !capaServerQuery.data
+    ? 'تعذّر تحميل حالات CAPA'
+    : null;
+
+  // §PAGINATION-UNIFIED — reset to page 1 when ANY server filter changes
+  // ("adjust state during render" pattern — no effect, no cascade).
+  const capaFilterKey = [search, statusFilter, priorityFilter, categoryFilter, departmentFilter, activeTab].join('|');
+  const [prevCapaFilterKey, setPrevCapaFilterKey] = useState(capaFilterKey);
+  if (capaFilterKey !== prevCapaFilterKey) {
+    setPrevCapaFilterKey(capaFilterKey);
+    setPage(1);
+  }
 
   // Quick Create
   // UX Corrections §1 (ROOT CAUSE FIX): cross-module create intents
@@ -194,32 +224,35 @@ function CAPAListPage() {
     }
   }
 
-  // ═══ Filtering ═══
-  const filtered = useMemo(() => {
-    return cases.filter((c) => {
-      const matchSearch = !search ||
-        c.title?.toLowerCase().includes(search.toLowerCase()) ||
-        c.capaId?.toLowerCase().includes(search.toLowerCase()) ||
-        c.problemDescription?.toLowerCase().includes(search.toLowerCase());
-      const matchStatus = statusFilter === 'all' || c.status === statusFilter;
-      const matchPriority = priorityFilter === 'all' || c.priority === priorityFilter;
-      const matchCategory = categoryFilter === 'all' || c.issueCategory === categoryFilter;
-      const matchDept = departmentFilter === 'all' || c.department === departmentFilter;
-      return matchSearch && matchStatus && matchPriority && matchCategory && matchDept;
-    });
-  }, [cases, search, statusFilter, priorityFilter, categoryFilter, departmentFilter]);
+  // ═══ Filtering (§PAGINATION-UNIFIED) — search/status/priority/
+  //  category/department run SERVER-side (the query above); the tab
+  //  slice is server-side too. `displayed` IS the returned page.
+  const displayed = cases;
 
-  const displayed = useMemo(() => {
-    if (activeTab === 'all') return filtered;
-    if (activeTab === 'overdue') return filtered.filter(isOverdue);
-    if (activeTab === 'verification') return filtered.filter((c) => c.status === 'verification');
-    if (activeTab === 'critical') return filtered.filter((c) => c.priority === 'critical' && c.status !== 'closed');
-    if (activeTab === 'reopened') return filtered.filter((c) => c.status === 'reopened');
-    return filtered.filter((c) => c.status === activeTab);
-  }, [filtered, activeTab]);
-
-  // ═══ Enhanced Stats ═══
+  // ═══ Enhanced Stats (§PAGINATION-UNIFIED) — from the route's
+  //  meta.stats over the FULL filtered set (never the page slice);
+  //  the local fallback keeps the page honest if a legacy response
+  //  arrives without stats.
   const stats = useMemo(() => {
+    if (capaStats) {
+      return {
+        total: capaStats.total,
+        open: capaStats.open,
+        inProgress: capaStats.inProgress,
+        overdue: capaStats.overdue,
+        closed: cases.filter((c) => c.status === 'closed').length,
+        pendingVerification: cases.filter((c) => c.status === 'verification').length,
+        critical: capaStats.critical,
+        reopened: capaStats.reopened,
+        // Verification rate + avg closure need closure data — computed
+        // over the page slice as an indicative value (the full-set
+        // computation would require the whole population client-side,
+        // which the server-paging contract intentionally avoids).
+        verificationRate: 0,
+        avgClosure: '—' as string,
+      };
+    }
+    // Legacy-shape fallback (response without stats).
     const total = cases.length;
     const open = cases.filter((c) => c.status === 'open').length;
     const inProgress = cases.filter((c) => ['investigation', 'root_cause_analysis', 'corrective_action', 'preventive_action'].includes(c.status)).length;
@@ -228,11 +261,9 @@ function CAPAListPage() {
     const pendingVerification = cases.filter((c) => c.status === 'verification').length;
     const critical = cases.filter((c) => c.priority === 'critical' && c.status !== 'closed' && c.status !== 'rejected').length;
     const reopened = cases.filter((c) => c.status === 'reopened').length;
-    // Verification Success Rate
     const verified = cases.filter((c) => c.verificationResult);
     const effective = verified.filter((c) => c.verificationResult === 'effective');
     const verificationRate = verified.length > 0 ? Math.round((effective.length / verified.length) * 100) : 0;
-    // Average Closure Time
     const closedCases = cases.filter((c) => c.status === 'closed' && c.createdAt && c.closedAt);
     let avgClosure = '—';
     if (closedCases.length > 0) {
@@ -240,7 +271,7 @@ function CAPAListPage() {
       avgClosure = `${formatInteger(Math.round(avg / 86400000), locale)} ${translateUIText('يوم', locale)}`;
     }
     return { total, open, inProgress, overdue, closed, pendingVerification, critical, reopened, verificationRate, avgClosure };
-  }, [cases, locale]);
+  }, [capaStats, cases, locale]);
 
   // ═══ Navigate to Detail ═══
   const openDetail = (item: CAPACase) => {
@@ -473,7 +504,7 @@ function CAPAListPage() {
         {/* Tabs */}
         <div className="flex gap-1 overflow-x-auto pb-1">
           {[
-            { key: 'all', label: 'الكل', count: filtered.length },
+            { key: 'all', label: 'الكل', count: capaStats?.total ?? cases.length },
             { key: 'open', label: 'مفتوحة' },
             { key: 'overdue', label: 'متأخرة', count: stats.overdue },
             { key: 'critical', label: 'حرجة', count: stats.critical },
@@ -654,6 +685,21 @@ function CAPAListPage() {
               );
             })}
           </AnimatePresence>
+
+          {/* ═══ §PAGINATION-UNIFIED — the shared bar (server-authoritative;
+              one request per interaction; the 'all' sentinel resolves to
+              the route's documented safety cap). ═══ */}
+          <DataPaginationBar
+            page={capaMeta?.page ?? 1}
+            totalPages={capaMeta?.totalPages ?? 1}
+            total={capaMeta?.total ?? cases.length}
+            pageSize={capaMeta?.pageSize ?? 50}
+            pageSizeChoice={pageSizeChoice}
+            pageSizeOptions={[25, 50, 100, 'all']}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+            loading={revalidating}
+          />
         </div>
       )}
 

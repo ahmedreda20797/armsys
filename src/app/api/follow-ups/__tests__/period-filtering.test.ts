@@ -8,10 +8,11 @@
 //    3. Invalid month → falls back to current month (never widens).
 //    4. Explicit startDate/endDate range keeps its custom-window
 //       semantics (pre-existing behavior).
-//    5. ATTENTION SET — the response's attention.overdue / dueToday
-//       carry the cross-month canonical population (a record created
-//       LAST month that is overdue still appears) computed with the
-//       canonical predicates; terminal records never count.
+//    5. NO ATTENTION ENVELOPE (§UNIFIED-NOTIFICATIONS-CLEANUP) — the
+//       response never carries `attention`; a cross-month overdue
+//       record never leaks into the period-bounded `data` either.
+//       The cross-month attention POPULATION is Home's surface
+//       (/api/home/stats).
 //    6. SCOPE — an own-scoped user receives only their records for
 //       ANY period; the month parameter cannot widen visibility.
 //    7. Period filtering runs INSIDE the authorized population.
@@ -182,29 +183,30 @@ describe('GET /api/follow-ups — server-side period filtering', () => {
     assert.equal(body.meta.month, null);
   });
 
-  it('5. attention set is cross-month and canonical', async () => {
+  it('5. no attention envelope; cross-month overdue never leaks into the list', async () => {
     const { body } = await get(`?month=${CUR}`, t.adminToken);
-    // The data list is current-month only…
+    // §UNIFIED-NOTIFICATIONS-CLEANUP — the removed alert bar was the
+    // envelope's only reader; the response must not carry it at all.
+    assert.equal('attention' in body, false, 'the attention envelope must be gone from the response');
+    // The data list is current-month only — last month's overdue and
+    // due-today records never leak into it.
     assert.ok(!body.data.some((r: any) => r.id === 'f-prev-overdue'));
-    // …but the overdue population includes LAST month's overdue record.
-    const overdueIds = body.attention.overdue.map((r: any) => r.id);
-    assert.deepEqual(overdueIds, ['f-prev-overdue']);
-    // Due-today: last month's record due today, and nothing else
-    // (the terminal record and future-due records are excluded).
-    const dueIds = body.attention.dueToday.map((r: any) => r.id);
-    assert.deepEqual(dueIds, ['f-prev-due-today']);
+    assert.ok(!body.data.some((r: any) => r.id === 'f-prev-due-today'));
+    assert.deepEqual(body.data.map((r: any) => r.id).sort(),
+      ['f-cur-a', 'f-cur-b', 'f-cur-future']);
   });
 
-  it('6. own-scoped user: only their records, for ANY period', async () => {
+  it('6. own-scoped user: only their records, for ANY period; no attention envelope either', async () => {
     for (const query of ['', `?month=${PREV}`, `?month=${CUR}`, `?month=${NEXT}`]) {
       const { status, body } = await get(query, ownToken);
       assert.equal(status, 200, `scope request failed: ${query}`);
       for (const r of body.data) {
         assert.equal(r.employeeId, 'empA1', `out-of-scope record leaked for ${query}`);
       }
-      // empB1 rows never appear in the attention set either.
-      for (const r of body.attention.overdue) assert.equal(r.employeeId, 'empA1');
-      for (const r of body.attention.dueToday) assert.equal(r.employeeId, 'empA1');
+      // §UNIFIED-NOTIFICATIONS-CLEANUP — with the envelope gone there is
+      // no cross-month side-channel at all: the response is the
+      // period-bounded scoped list, nothing else.
+      assert.equal('attention' in body, false, `attention envelope leaked for ${query}`);
     }
   });
 

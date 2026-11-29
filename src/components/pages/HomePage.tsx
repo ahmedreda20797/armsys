@@ -51,6 +51,15 @@ import { SaveStateIndicator, type SaveState } from '@/components/shared/SaveStat
 import { getRequestTypeLabel } from '@/lib/date-utils';
 import { deductionTypeLabel } from '@/lib/quality-deductions/domain';
 import { getDepartureUrgency, travelDaysUntil } from '@/lib/travel-status';
+// §UNIFIED-NOTIFICATIONS-FINAL (Improvement 2) — the 10-day departure /
+// 14-day return attention windows, derived from the trips Home already
+// receives (canonical helpers only).
+import {
+  buildTravelAttention,
+  describeTravelAttention,
+  travelAttentionSeverity,
+  TRAVEL_ATTENTION_QUEUE_MAX,
+} from '@/lib/travel-attention';
 import {
   Clock, FileText, Plane, AlertTriangle, CheckCircle2,
   RefreshCw, Eye, EyeOff,
@@ -97,10 +106,10 @@ interface TravelAlertItem {
 
 interface DeptTodayStat { name: string; employeeCount: number; presentToday: number; lateToday: number; absentToday: number; }
 interface RequestTypeSummary { type: string; label: string; pending: number; approved: number; rejected: number; }
-interface TodayFollowUpItem { id: string; employeeId: string; employeeName: string; employeeDepartment: string; responsiblePersonName: string; responsiblePersonId: string; followUpType: string; priorityLevel: string; status: string; nextFollowUpDate: string; }
+interface TodayFollowUpItem { id: string; employeeId: string; employeeName: string; employeeDepartment: string; responsiblePersonName: string; responsiblePersonId: string; followUpType: string; priorityLevel: string; status: string; nextFollowUpDate: string; /** The record's period month ("YYYY-MM") — deep links open the month that holds the record. */ month?: string | null; }
 interface FollowUpsSummary { totalActive: number; totalOverdue: number; totalCompleted: number; todaysScheduled: number; }
 /** §Home-CC WORK QUEUE — per-item overdue follow-up (derived server-side). */
-interface OverdueFollowUpItem { id: string; employeeId: string; employeeName: string; employeeDepartment: string; followUpType: string; priorityLevel: string; responsiblePersonName: string; nextFollowUpDate: string; daysOverdue: number; }
+interface OverdueFollowUpItem { id: string; employeeId: string; employeeName: string; employeeDepartment: string; followUpType: string; priorityLevel: string; responsiblePersonName: string; nextFollowUpDate: string; daysOverdue: number; /** The record's period month ("YYYY-MM") — deep links open the month that holds the record. */ month?: string | null; }
 
 interface MonthlyPerformance {
   monthLabel: string; monthKey: string; totalDelays: number;
@@ -686,7 +695,10 @@ export default function HomePage() {
       secondary: `${f.employeeName}${f.employeeDepartment ? ` · ${f.employeeDepartment}` : ''}${f.responsiblePersonName ? ` — ${L('مسؤول', 'owner')}: ${f.responsiblePersonName}` : ''}`,
       trailing: L(`${f.daysOverdue} ${f.daysOverdue === 1 ? 'يوم' : 'أيام'} تأخير`, `${f.daysOverdue}d overdue`),
       actionLabel: t('action.followUp'),
-      onClick: () => navigateTo('followUps', f.id),
+      // §UNIFIED-NOTIFICATIONS-FINAL (Improvement 3) — the record's own
+      // month travels with the link, so the page opens the period that
+      // actually holds it (its locate flow covers a missing month).
+      onClick: () => navigateTo('followUps', f.id, f.month ? { month: f.month } : undefined),
     });
   }
 
@@ -702,6 +714,35 @@ export default function HomePage() {
       onClick: () => navigateTo('travel', tr.id),
     });
   });
+
+  // 2b) §UNIFIED-NOTIFICATIONS-FINAL (Improvement 2) — Travel attention
+  //     windows. The removed Travel alert bar listed departures within
+  //     10 days and returns within 14 days; nothing else covered them
+  //     (the rows above are departures ≤ 72 h only). Derived from the
+  //     SAME `upcomingTravel` payload — no extra request, no payload
+  //     change — through the canonical window/urgency helpers: ONE row
+  //     per trip (trips already listed above are never repeated),
+  //     nearest first, bounded so the queue stays short. Each row opens
+  //     the exact trip through the established record deep link.
+  const displayedUrgentTravelIds = new Set(urgentTravels.slice(0, 3).map((tr) => tr.id));
+  const travelAttention = buildTravelAttention(stats.upcomingTravel, {
+    excludeTripIds: displayedUrgentTravelIds,
+    max: TRAVEL_ATTENTION_QUEUE_MAX,
+  });
+  for (const entry of travelAttention) {
+    const tr = entry.trip;
+    const ar = describeTravelAttention(entry, 'ar');
+    const en = describeTravelAttention(entry, 'en');
+    queueItems.push({
+      id: `q-travel-att-${tr.id}`,
+      severity: travelAttentionSeverity(entry),
+      primary: L(`${ar.title} — ${tr.destination}`, `${en.title} — ${tr.destination}`),
+      secondary: `${tr.employeeName}${tr.employeeDepartment ? ` · ${tr.employeeDepartment}` : ''}`,
+      trailing: L(ar.when, en.when),
+      actionLabel: t('action.open'),
+      onClick: () => navigateTo('travel', tr.id),
+    });
+  }
 
   // 3) Late employees — per record.
   stats.lateEmployees.slice(0, 3).forEach((late) => {
@@ -760,7 +801,10 @@ export default function HomePage() {
       primary: L(`متابعة مستحقة اليوم — ${fuTypeAr(fu.followUpType)}`, `Follow-up due today — ${fuTypeEn(fu.followUpType)}`),
       secondary: `${fu.employeeName}${fu.employeeDepartment ? ` · ${fu.employeeDepartment}` : ''}${fu.responsiblePersonName ? ` — ${L('مسؤول', 'owner')}: ${fu.responsiblePersonName}` : ''}`,
       actionLabel: t('action.followUp'),
-      onClick: () => navigateTo('followUps', fu.id, { dueToday: '1' }),
+      // §UNIFIED-NOTIFICATIONS-FINAL (Improvement 3) — a record created
+      // last month can be DUE TODAY: the month seed keeps dueToday=1
+      // (it does not block the record) and opens the right period.
+      onClick: () => navigateTo('followUps', fu.id, { dueToday: '1', ...(fu.month ? { month: fu.month } : {}) }),
     });
   });
 

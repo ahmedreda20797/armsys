@@ -21,6 +21,14 @@ function getTodayStr(): string {
   return `${String(now.getDate()).padStart(2, '0')}/${String(now.getMonth() + 1).padStart(2, '0')}/${now.getFullYear()}`;
 }
 
+/** §UNIFIED-NOTIFICATIONS-FINAL (Improvement 3) — a follow-up record's
+ *  PERIOD month ("YYYY-MM") from its canonical `date` day key, or null
+ *  when the date is unusable (the deep link then falls back to the
+ *  receiver's locate flow instead of opening a wrong month). */
+function monthKeyOfRecordDate(date: unknown): string | null {
+  return typeof date === 'string' && /^\d{4}-\d{2}/.test(date) ? date.slice(0, 7) : null;
+}
+
 function parseDateToSortable(dateStr: string): number {
   const parts = dateStr.split('/');
   if (parts.length !== 3) return 0;
@@ -543,6 +551,11 @@ export async function GET(request: NextRequest) {
           priorityLevel: f.priorityLevel,
           status: f.status,
           nextFollowUpDate: f.nextFollowUpDate,
+          // §UNIFIED-NOTIFICATIONS-FINAL (Improvement 3) — the record's
+          // PERIOD (its canonical `date`), so a deep link opens the
+          // correct month instead of the page's current-month default
+          // (a record created last month can be due today).
+          month: monthKeyOfRecordDate(f.date),
         };
       });
 
@@ -580,6 +593,11 @@ export async function GET(request: NextRequest) {
           responsiblePersonName: (empMap.get(f.responsiblePerson)?.name || '') as string,
           nextFollowUpDate: f.nextFollowUpDate as string,
           daysOverdue: Number.isFinite(dueMs) ? Math.max(0, Math.floor((nowMs - dueMs) / 86_400_000)) : 0,
+          // §UNIFIED-NOTIFICATIONS-FINAL (Improvement 3) — the record's
+          // PERIOD (its canonical `date` month): an overdue record may
+          // belong to ANY month; the deep link opens the month that
+          // actually holds it.
+          month: monthKeyOfRecordDate(f.date),
         };
       })
       .sort((a, b) =>

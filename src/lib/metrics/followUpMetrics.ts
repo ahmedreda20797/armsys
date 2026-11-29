@@ -109,6 +109,59 @@ export function followUpOverdueDays(f: FollowUpLike, now: Date = new Date()): nu
   return Math.floor(ms / (24 * 60 * 60 * 1000));
 }
 
+// ══════════════════════════════════════════════════════════════
+//  §FOLLOW-UP-RESOLUTION — resolution-time semantics
+//
+//  Resolution time = closedAt − createdAt, measured ONLY on records in
+//  a RESOLUTION status ('resolved' | 'closed'). 'cancelled' is an
+//  abort, not a resolution — it never carries closedAt and never
+//  contributes a duration. Everything unmeasurable returns null: an
+//  open record, a legacy record without closedAt (the field is stamped
+//  from this task forward, never backfilled), an unparseable
+//  timestamp, or a closedAt earlier than createdAt (corrupt data).
+//  Callers render null as "Not resolved" — a duration is NEVER
+//  fabricated from updatedAt or the report generation date.
+// ══════════════════════════════════════════════════════════════
+
+/** The statuses whose transition INTO stamps closedAt (resolution, not cancellation). */
+export const RESOLVED_FOLLOWUP_STATUSES = ['resolved', 'closed'] as const;
+
+export function isResolutionStatus(status: string | null | undefined): boolean {
+  return (RESOLVED_FOLLOWUP_STATUSES as readonly string[]).includes(status ?? '');
+}
+
+/** An ISO-like timestamp that `new Date()` parses into a finite instant. */
+function parseTimestampMs(raw: unknown): number | null {
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+  const t = new Date(raw).getTime();
+  return Number.isFinite(t) ? t : null;
+}
+
+/**
+ * Resolution duration in MILLISECONDS, or null when unmeasurable.
+ * Gates: resolution status + real closedAt + real createdAt +
+ * closedAt >= createdAt. Pure — same record, same answer.
+ */
+export function followUpResolutionMs(
+  rec: FollowUpLike & { closedAt?: string | null; createdAt?: string | null },
+): number | null {
+  if (!isResolutionStatus(rec.status)) return null;
+  const closedMs = parseTimestampMs(rec.closedAt);
+  if (closedMs === null) return null;
+  const createdMs = parseTimestampMs(rec.createdAt);
+  if (createdMs === null) return null;
+  if (closedMs < createdMs) return null;
+  return closedMs - createdMs;
+}
+
+/** Resolution duration in whole days (floor of ms / 24h), or null. */
+export function followUpResolutionDays(
+  rec: FollowUpLike & { closedAt?: string | null; createdAt?: string | null },
+): number | null {
+  const ms = followUpResolutionMs(rec);
+  return ms === null ? null : Math.floor(ms / (24 * 60 * 60 * 1000));
+}
+
 /**
  * ONE pass producing exactly `{ overdue: rows.filter(isOverdueFollowUp),
  * dueToday: rows.filter(isDueToday) }` — for callers that need both sets

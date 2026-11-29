@@ -340,3 +340,5 @@ console.log(
     );
   }
 }
+
+// §DEV-ROUTE-RE registration marker (Global Fix session)

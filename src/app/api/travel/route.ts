@@ -2,10 +2,6 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAll, withEmployee } from '@/lib/db';
 import { verifyPermission, requireAuth } from '@/lib/verify-permission';
 import { asScopeViewer, employeeInScope, authScopeViewer, filterRowsByEmployeeScope, resolveEmployeeScopeFromDb } from '@/lib/scope/server';
-// §TRAVEL-THRESHOLD — the ONE canonical DD/MM/YYYY day-delta helper
-// (DST-safe); the route must not keep its own copy.
-import { getDaysRemaining } from '@/lib/date-utils';
-import { isDepartureAttention, isReturnAttention } from '@/lib/travel-status';
 // §DEAL-DATES — canonical deal date dimensions + the DEFAULT DATE =
 // TODAY doctrine (dealClosedAt default).
 import { todayDisplayDate, isValidDisplayDate, normalizeArabicDigits } from '@/lib/date-utils';
@@ -81,32 +77,15 @@ export async function GET(request: NextRequest) {
     // fabricated months; unattributable deals contribute no bucket) ──
     const availableMonths = availableMonthsForBasis(travelDeals as any[], filters.dateBasis);
 
-    // ── Urgent trips (Phase 6 §6 + §TRAVEL-THRESHOLD) — include BOTH
-    //     upcoming DEPARTURES and upcoming RETURNS, each with its OWN
-    //     independent attention window from src/lib/travel-status.ts:
-    //       departure → DEPARTURE_ATTENTION_DAYS (10 = the قريب rule)
-    //       return    → RETURN_ATTENTION_DAYS (14, deliberately its own
-    //                   concept — a return in 2 days IS a real attention
-    //                   item even when the departure already passed).
-    //     Each urgent entry carries `urgentType: 'departure' | 'return'`
-    //     so the consumer labels the event correctly. ──
-    const urgentTripsRaw = (travelDeals as any[])
-      .filter((t) => !isCanceledDeal(t))
-      .flatMap((t) => {
-        const daysLeft = getDaysRemaining(t.departureDate);
-        const retDays = t.returnDate ? getDaysRemaining(t.returnDate) : null;
-        const out: Array<{ t: any; daysLeft: number; urgentType: 'departure' | 'return' }> = [];
-        if (isDepartureAttention(daysLeft)) {
-          out.push({ t, daysLeft, urgentType: 'departure' });
-        }
-        if (typeof retDays === 'number' && isReturnAttention(retDays)) {
-          out.push({ t, daysLeft: retDays, urgentType: 'return' });
-        }
-        return out;
-      })
-      .sort((a, b) => a.daysLeft - b.daysLeft);
-
-    const urgentTrips = urgentTripsRaw.map(({ t, urgentType }) => ({ ...t, urgentType }));
+    // ── §UNIFIED-NOTIFICATIONS-CLEANUP — the `urgentTrips` field was
+    // REMOVED from this response. It existed ONLY to feed the page's
+    // alert bar (removed): a full-record copy of every trip inside the
+    // departure ≤ 10 days / return ≤ 14 days attention windows,
+    // re-serialized on every list request. The attention-window
+    // predicates stay canonical in lib/travel-status (Home's 72h
+    // departure queue + the trip cards' own urgency badges still use
+    // that module); the 10/14-day window listing has no centralized
+    // surface — documented as a known gap, not silently re-homed. ──
 
     // ── Pagination ──
     const page = parseInt(searchParams.get('page') || '1', 10);
@@ -128,7 +107,6 @@ export async function GET(request: NextRequest) {
       counts: tabCounts,
       availableMonths,
       dateBasis: filters.dateBasis,
-      urgentTrips,
     });
   } catch (error) {
     console.error('Fetch travel deals error:', error);

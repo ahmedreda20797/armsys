@@ -11,6 +11,8 @@
 //    • §9  user validation vocabulary (email format gate)
 // ══════════════════════════════════════════════════════════════
 
+import '../../__tests__/m01-test-support';
+import { setTable } from '../../__tests__/m01-test-support';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { dedupeEmployeesByIdentity, employeeIdentityKey } from '@/lib/risk/employee-identity';
@@ -22,7 +24,7 @@ import { buildOrgIndex } from '@/lib/organization/graph';
 import { resolveReportRequest } from '@/lib/reports/scope';
 import { QUALITY_DEDUCTIONS_REPORT, FOLLOW_UPS_REPORT } from '@/lib/reports/registry';
 import {
-  filterFollowUpRecords, groupFollowUpsByEmployee, summarizeFollowUps,
+  buildFollowUpsRiskIndex, filterFollowUpRecords, groupFollowUpsByEmployee, runFollowUpsReport, summarizeFollowUps,
 } from '@/lib/reports/runners/follow-ups';
 import { filterQualityDeductionRecords } from '@/lib/reports/runners/quality-deductions';
 import { loadEmployeeOrgRefs } from '@/lib/reports/employee-org';
@@ -269,50 +271,130 @@ function resolvedForFollowUps(overrides: Record<string, unknown> = {}) {
   return resolution.value;
 }
 
-describe('§24 follow-ups report (deterministic)', () => {
+describe('§24 follow-ups report (deterministic — REDESIGNED analytical contract)', () => {
   const records = [
     followUpRecord({ id: 'f1', employeeId: 'e1', status: 'open' }),
-    followUpRecord({ id: 'f2', employeeId: 'e1', status: 'resolved' }),
-    followUpRecord({ id: 'f3', employeeId: 'e2', status: 'open', nextFollowUpDate: '2026-09-10' }), // overdue vs 2026-09-14
+    followUpRecord({
+      id: 'f2', employeeId: 'e1', status: 'resolved',
+      createdAt: '2026-09-01T10:00:00Z', closedAt: '2026-09-03T10:00:00Z',
+    }),
+    followUpRecord({ id: 'f3', employeeId: 'e2', status: 'open', followUpType: 'behavior' }),
     followUpRecord({ id: 'f4', employeeId: 'e3', status: 'closed', date: '2026-08-20' }), // previous month
   ];
 
   it('period scoping excludes other months', () => {
-    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}), new Date('2026-09-14T12:00:00Z'));
+    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}));
     assert.deepEqual(rows.map((r) => r.id).sort(), ['f1', 'f2', 'f3']);
   });
 
   it('status and type filters narrow the dataset server-side', () => {
-    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({ filters: { status: 'open' } }), new Date('2026-09-14T12:00:00Z'));
+    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({ filters: { status: 'open' } }));
     assert.deepEqual(rows.map((r) => r.id).sort(), ['f1', 'f3']);
-    const byType = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({ filters: { type: 'quality' } }), new Date('2026-09-14T12:00:00Z'));
-    assert.equal(byType.length, 3);
+    const byType = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({ filters: { type: 'quality' } }));
+    assert.equal(byType.length, 2);
   });
 
-  it('summary is deterministic: completion rate, overdue count, avg delay', () => {
-    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}), new Date('2026-09-14T12:00:00Z'));
+  it('§REPORT-FIELDS — the four operational fields are REMOVED from report rows', () => {
+    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}));
+    for (const row of rows) {
+      assert.equal('nextFollowUpDate' in row, false, 'next follow-up date removed');
+      assert.equal('overdueDays' in row, false, 'days overdue removed');
+      assert.equal('responsible' in row, false, 'responsible person removed');
+      assert.equal('status' in row, false, 'status is NOT a report field (statusKey stays internal)');
+    }
+  });
+
+  it('summary is deterministic: totals, coverage, resolution metrics', () => {
+    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}));
     const summary = summarizeFollowUps(rows);
     assert.equal(summary.totalCount, 3);
-    assert.equal(summary.completedCount, 1);
-    assert.equal(summary.overdueCount, 1);
-    assert.equal(summary.completionRate, 33);
-    assert.ok(summary.avgOverdueDays > 0);
+    assert.equal(summary.employees, 2);
+    assert.equal(summary.categories, 2);
+    // Exactly one record carries a real closure timestamp (f2: 2 days).
+    assert.equal(summary.measurableResolutions, 1);
+    assert.equal(summary.unmeasuredCount, 2, 'open records are NOT fabricated into durations');
+    assert.equal(summary.measurableResolutionPct, 33);
+    assert.equal(summary.avgResolutionDays, 2);
   });
 
-  it('per-employee grouping produces rates, repeated issues and distributions', () => {
-    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}), new Date('2026-09-14T12:00:00Z'));
+  it('§RESOLUTION — resolved records carry the closedAt − createdAt duration; open records "لم تُحل"', () => {
+    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}));
+    const f2 = rows.find((r) => r.id === 'f2');
+    const f1 = rows.find((r) => r.id === 'f1');
+    assert.equal(f2?.resolutionDays, 2);
+    assert.equal(f2?.resolutionLabel, 'يومان');
+    assert.equal(f1?.resolutionDays, null);
+    assert.equal(f1?.resolutionLabel, 'لم تُحل');
+  });
+
+  it('§RISK — per-employee risk comes from the CANONICAL computeRisk (follow-up domain, report scope)', () => {
+    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}));
+    const risk = buildFollowUpsRiskIndex(rows);
+    const { computeRisk, levelForScore } = (require('@/lib/metrics') as typeof import('@/lib/metrics'));
+    // e1: f1 (open) + f2 (resolved) — SAME type twice in scope → the
+    // canonical repeated flag fires (factors.ts: 0/1 per identity).
+    const e1Input = {
+      delayCount: 0, absenceCount: 0, qualityCount: 0, hrCount: 0,
+      openFollowUpCount: 1, highPriorityFollowUpCount: 0, criticalFollowUpCount: 0,
+      openComplaintCount: 0, repeatedIssueCount: 1,
+      openCapaCount: 0, overdueCapaCount: 0, criticalCapaCount: 0, reopenedCapaCount: 0,
+    };
+    const e1Expected = computeRisk(e1Input);
+    assert.equal(risk.get('e1')?.score, e1Expected.score);
+    assert.equal(risk.get('e1')?.level, levelForScore(e1Expected.score));
+    assert.ok(risk.get('e1')!.score > 0, 'an open follow-up raises the score above zero');
+    // e2: a single open behavior record — one open follow-up, no repetition.
+    const e2Expected = computeRisk({ ...e1Input, repeatedIssueCount: 0 });
+    assert.equal(risk.get('e2')?.score, e2Expected.score);
+    assert.ok(risk.get('e2')!.score < risk.get('e1')!.score, 'the repeated flag differentiates the two employees');
+  });
+
+  it('per-employee grouping: counts, main categories, recurrence, resolution, risk', () => {
+    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}));
     const groups = groupFollowUpsByEmployee(rows);
     const g1 = groups.find((g) => g.employeeId === 'e1');
     assert.equal(g1?.followUpCount, 2);
-    assert.equal(g1?.completedCount, 1);
-    assert.equal(g1?.completionRate, 50);
-    assert.equal(g1?.statusDistribution.includes('مفتوحة: 1'), true);
+    assert.equal(g1?.measurableResolutions, 1);
+    assert.equal(g1?.avgResolutionDays, 2);
+    assert.ok(g1!.mainCategories.includes('جودة'), 'categories resolve to labels');
+    assert.ok(groups.every((g) => typeof g.riskScore === 'number' && g.riskLevel.length > 0));
   });
 
-  it('follow-up labels never leak raw codes', () => {
-    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}), new Date('2026-09-14T12:00:00Z'));
-    assert.equal(rows[0].type, 'جودة');
-    assert.ok(['مفتوحة', 'قيد المراجعة', 'قيد المتابعة', 'تم الحل', 'مغلقة', 'ملغاة'].includes(rows[0].status));
+  it('labels never leak raw codes; unknown keys fall back to the verbatim value', () => {
+    const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}));
+    assert.ok(rows.every((r) => r.type.length > 0));
+    assert.ok(rows.every((r) => !r.typeKey.includes('__')), 'no invented keys');
+    const withLegacy = [...records, followUpRecord({ id: 'f5', employeeId: 'e1', followUpType: 'ملاحظة حرة قديمة' })];
+    const legacyRows = filterFollowUpRecords(withLegacy, ORG_EMPLOYEES as never, resolvedForFollowUps({}));
+    const legacy = legacyRows.find((r) => r.id === 'f5');
+    assert.equal(legacy?.type, 'ملاحظة حرة قديمة', 'legacy free-text keeps its meaning (verbatim fallback)');
+    assert.equal(legacy?.typeKey, 'ملاحظة حرة قديمة');
+  });
+
+  it('§ANALYTICS — the runner builds the management payload (Pareto, trend, insights, risk scope note)', async () => {
+    // The orchestrator reads the (stubbed) store — seed the SAME records.
+    setTable('followUps', records as unknown as Record<string, unknown>[]);
+    setTable('employees', ORG_EMPLOYEES as unknown as Record<string, unknown>[]);
+    setTable('orgNodes', ORG_NODES as unknown as Record<string, unknown>[]);
+    const result = await runFollowUpsReport(resolvedForFollowUps({}));
+    const analytics = result.analytics as unknown as {
+      executive: { totalRecords: number; measurableResolutionPct: number; medianResolutionDays: number | null };
+      categoryPareto: Array<{ typeKey: string; count: number; sharePct: number; cumulativePct: number }>;
+      monthlyTrend: Array<{ monthKey: string; count: number }>;
+      insights: Array<{ severity: string; message: string }>;
+      scopeNote: string;
+    };
+    assert.equal(analytics.executive.totalRecords, 3);
+    assert.equal(analytics.executive.measurableResolutionPct, 33);
+    assert.equal(analytics.executive.medianResolutionDays, 2);
+    // Pareto: cumulative share reaches 100 and counts sum to the total.
+    const countSum = analytics.categoryPareto.reduce((s, c) => s + c.count, 0);
+    assert.equal(countSum, 3);
+    const lastCumulative = analytics.categoryPareto[analytics.categoryPareto.length - 1].cumulativePct;
+    assert.equal(lastCumulative, 100);
+    assert.ok(Array.isArray(analytics.monthlyTrend) && analytics.monthlyTrend.length >= 1);
+    assert.match(analytics.scopeNote, /computeRisk/);
+    assert.ok(Array.isArray(analytics.insights), 'insights is a list (possibly empty for tiny datasets)');
   });
 });
 

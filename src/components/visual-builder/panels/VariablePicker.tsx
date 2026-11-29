@@ -6,7 +6,8 @@
  * Supports search, filtering, favorites, and selection.
  */
 
-import React, { memo, useState, useMemo } from 'react';
+import React, { memo, useRef, useState, useMemo } from 'react';
+import { useOverlayModal } from '@/hooks/use-overlay-modal';
 import { Search, Star, X, Check, ChevronRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { VARIABLE_SOURCES } from '../engine/v2-catalogs';
@@ -74,12 +75,23 @@ export const VariablePicker = memo(function VariablePicker({
     });
   };
 
+  // §OVERLAY-FIX — shared modality contract: scroll lock, focus
+  // trap, Escape, focus restore (Radix-equivalent behavior for
+  // this custom overlay).
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useOverlayModal({ active: open, containerRef: dialogRef, onEscape: onClose });
+
   if (!open) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={onClose}>
       <div
-        className="w-full max-w-2xl max-h-[80vh] flex flex-col bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl overflow-hidden"
+        ref={dialogRef}
+
+        role="dialog"
+        aria-modal="true"
+        tabIndex={-1}
+        className="w-full max-w-2xl max-h-[80vh] flex flex-col bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl overflow-hidden outline-none"
         onClick={(e) => e.stopPropagation()}
        
       >

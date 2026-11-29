@@ -6,7 +6,8 @@
  * category, tags). Persists via the node template store (localStorage-backed).
  */
 
-import React, { memo, useState } from 'react';
+import React, { memo, useRef, useState } from 'react';
+import { useOverlayModal } from '@/hooks/use-overlay-modal';
 import { BookmarkPlus, X, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { VBNode, VBNodeConfig } from '../engine/v2-types';
@@ -51,12 +52,24 @@ export const SaveNodeTemplateDialog = memo(function SaveNodeTemplateDialog({
     onClose();
   };
 
+  // §OVERLAY-FIX — shared modality contract (scroll lock, focus
+  // trap, Escape, focus restore). The parent mounts this dialog
+  // only while it is open, so the contract is active for the
+  // component's whole lifetime.
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useOverlayModal({ active: true, containerRef: dialogRef, onEscape: onClose });
+
   const inputCls = 'w-full bg-slate-800/60 border border-slate-700/50 rounded-lg px-3 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-brand-500/50';
 
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" onClick={onClose}>
       <div
-        className="w-full max-w-md bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl overflow-hidden"
+        ref={dialogRef}
+
+        role="dialog"
+        aria-modal="true"
+        tabIndex={-1}
+        className="w-full max-w-md bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl overflow-hidden outline-none"
         onClick={(e) => e.stopPropagation()}
        
       >

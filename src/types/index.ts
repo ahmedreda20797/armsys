@@ -359,6 +359,16 @@ export interface FollowUp {
   relatedCapaId: string | null;
   createdAt: string;
   updatedAt: string;
+  /**
+   * §FOLLOW-UP-RESOLUTION — the ACTUAL closure timestamp, stamped by the
+   * server at the moment the status transitions into resolved/closed
+   * (never derived from `updatedAt`, which any edit would pollute, and
+   * never backfilled). Cleared when a record leaves the resolution
+   * statuses (reopen); a resolved↔closed move keeps the FIRST closure.
+   * Legacy records predate the field → undefined → "Not resolved" in
+   * reports (missing data is never fabricated into a duration).
+   */
+  closedAt?: string | null;
 }
 export interface CAPACase {
   id: string;

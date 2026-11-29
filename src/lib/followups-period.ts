@@ -17,13 +17,6 @@
 import { currentMonthKey } from '@/lib/date-utils';
 import { isValidMonthKey } from '@/lib/month-utils';
 
-/** The cross-month attention set the GET response carries alongside
- *  the period-bounded list (canonical predicates, server-computed). */
-export interface FollowUpsAttentionPayload {
-  overdue: Record<string, any>[];
-  dueToday: Record<string, any>[];
-}
-
 export interface MonthBounds {
   /** Inclusive lower bound — "YYYY-MM-01". */
   start: string;

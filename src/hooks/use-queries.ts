@@ -9,7 +9,7 @@ import { queryKeys } from '@/lib/cache/query-keys';
 import { freshnessFor } from '@/lib/cache/cache-policy';
 import { invalidateDomain, invalidateDomains, REFRESH_ALL_DOMAINS, type MutationDomain } from '@/lib/cache/invalidation';
 import { TRAVEL_SAVE_TIMEOUT_MS } from '@/lib/travel-form';
-import { followUpsPeriodToken, type FollowUpsAttentionPayload } from '@/lib/followups-period';
+import { followUpsPeriodToken } from '@/lib/followups-period';
 
 // ═════════════════════════════════════════════════════════════
 //  Query Key Factory — canonical definitions live in
@@ -258,7 +258,6 @@ export interface TravelApiResponse {
   pagination: { page: number; pageSize: number; total: number; totalPages: number };
   counts: { all: number; upcoming: number; in_progress: number; returned: number };
   availableMonths: string[];
-  urgentTrips: any[];
   /** Echo of the resolved date basis the period filter used. */
   dateBasis?: string;
 }
@@ -677,11 +676,14 @@ export function useDashboardUsers(variant: 'basic' | 'full' = 'full', enabled = 
   });
 }
 
-/** Full follow-up list + per-employee risk scores + the canonical
- *  attention set (overdue / dueToday), all for ONE period. The period
- *  is part of the cache identity (§16) — October and September never
- *  collide — and the server restricts the response to it, so the
- *  client never receives the full historical dataset. Identity rules:
+/** Full follow-up list + per-employee risk scores, all for ONE period.
+ *  The period is part of the cache identity (§16) — October and
+ *  September never collide — and the server restricts the response to
+ *  it, so the client never receives the full historical dataset.
+ *  §UNIFIED-NOTIFICATIONS-CLEANUP — the cross-month attention payload
+ *  no longer travels with this response (its only reader, the page's
+ *  alert bar, is removed; Home's /api/home/stats remains the
+ *  centralized overdue/due-today surface). Identity rules:
  *    • `dateRange` set (either bound) → explicit startDate/endDate
  *      request (pre-existing custom-range semantics, server-side).
  *    • Otherwise the `month` key ("YYYY-MM") is sent; omitted/blank →
@@ -694,16 +696,13 @@ export function useDashboardUsers(variant: 'basic' | 'full' = 'full', enabled = 
 interface FollowUpsListPayload {
   data?: any[];
   employeeRiskScores?: Record<string, number>;
-  attention?: FollowUpsAttentionPayload;
   meta?: any;
 }
 function selectFollowUpsList(payload: FollowUpsListPayload | any[]) {
   const items = Array.isArray(payload) ? payload : payload?.data || [];
-  const empty = { overdue: [] as any[], dueToday: [] as any[] };
   return {
     followUps: Array.isArray(items) ? items : [],
     employeeRiskScores: (Array.isArray(payload) ? {} : payload?.employeeRiskScores) || {},
-    attention: (!Array.isArray(payload) && payload?.attention) || empty,
     meta: (!Array.isArray(payload) && payload?.meta) || undefined,
   };
 }
@@ -713,7 +712,9 @@ export function useFollowUpsList(
   dateRange: { start?: string; end?: string } | null,
   enabled = true,
   page: number = 1,
-  pageSize: number = 50,
+  /** A concrete size, or the 'all' sentinel — the server resolves 'all'
+   *  to its documented safety cap (period-bounded, never unlimited). */
+  pageSize: number | 'all' = 50,
   /** §P1-FIX server-side filter push-down — the server applies these
    *  BEFORE pagination so totals and slices stay consistent. */
   serverFilters?: {
@@ -741,7 +742,9 @@ export function useFollowUpsList(
   // (The old hook omitted `page` on page 1 and the route's legacy
   // branch returned the ENTIRE period.)
   params.set('page', String(page > 0 ? page : 1));
-  params.set('pageSize', String(pageSize > 0 ? pageSize : 50));
+  // §PAGINATION-ALL — 'all' travels verbatim; the route resolves it to
+  // its safety cap and echoes the effective size in meta.pageSize.
+  params.set('pageSize', pageSize === 'all' ? 'all' : String(pageSize > 0 ? pageSize : 50));
   const f = serverFilters;
   if (f?.employeeId) params.set('employeeId', f.employeeId);
   if (f?.status && f.status !== 'all') params.set('status', f.status);
@@ -821,10 +824,42 @@ export function useBiometricsList(enabled = true) {
 }
 
 /** CAPA cases, unpaginated (the page needs the whole operational set). */
-export function useCapaList(enabled = true) {
+export interface CapaListParams {
+  search?: string;
+  status?: string;
+  priority?: string;
+  category?: string;
+  department?: string;
+  /** Operational tab slice (all | overdue | verification | critical | reopened | <status>). */
+  tab?: string;
+  page?: number;
+  /** A concrete size (10–100) or the 'all' sentinel (server-resolved cap). */
+  pageSize?: number | 'all';
+}
+
+export function useCapaList(enabled = true, params: CapaListParams = {}) {
+  const { search = '', status = '', priority = '', category = '', department = '', tab = 'all', page = 1, pageSize = 100 } = params;
   return useQuery({
-    queryKey: queryKeys.capaList,
-    queryFn: () => apiFetch<{ data?: any[]; total?: number }>('/api/capa-cases'),
+    queryKey: [...queryKeys.capaList, tab, search, status, priority, category, department, page, String(pageSize)],
+    queryFn: () => {
+      const sp = new URLSearchParams();
+      if (search.trim()) sp.set('search', search.trim());
+      if (status && status !== 'all') sp.set('status', status);
+      if (priority && priority !== 'all') sp.set('priority', priority);
+      if (category && category !== 'all') sp.set('issueCategory', category);
+      if (department && department !== 'all') sp.set('department', department);
+      if (tab && tab !== 'all') sp.set('tab', tab);
+      sp.set('page', String(page > 0 ? page : 1));
+      sp.set('pageSize', pageSize === 'all' ? 'all' : String(pageSize));
+      return apiFetch<{
+        data?: any[];
+        total?: number;
+        limit?: number;
+        offset?: number;
+        pagination?: { page: number; pageSize: number; total: number; totalPages: number };
+        stats?: { total: number; open: number; inProgress: number; overdue: number; critical: number; reopened: number };
+      }>(`/api/capa-cases?${sp.toString()}`);
+    },
     staleTime: freshnessFor('capaCases').staleTime,
     enabled,
   });

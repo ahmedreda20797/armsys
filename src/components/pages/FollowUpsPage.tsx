@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { isOverdueFollowUp, isDueToday } from '@/lib/metrics/followUpMetrics';
-import { ReportView } from '@/components/shared/reports/ReportView';
+import FollowUpsReportWorkspace from '@/components/shared/reports/FollowUpsReportWorkspace';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePermissions } from '@/hooks/usePermissions';
@@ -18,11 +18,12 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { EmployeeLink } from '@/components/shared/EmployeeLink';
 import { PageHeaderBar } from '@/components/shared/PageHeaderBar';
+import { DataPaginationBar, type PageSizeOption } from '@/components/shared/DataPaginationBar';
+import { usePaginationState } from '@/hooks/use-pagination-state';
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog';
 import { EmployeeSearchInput } from '@/components/shared/EmployeeSearchInput';
 import { UserSearchInput } from '@/components/shared/UserSearchInput';
 import { CAPALinkBadge } from '@/components/shared/CAPALinkBadge';
-import { AttentionPanel, type AttentionItem } from '@/components/shared/AttentionPanel';
 import { DataFreshnessIndicator } from '@/components/shared/DataFreshnessIndicator';
 import { SmartActionMenu, type SmartAction } from '@/components/shared/SmartActionMenu';
 import type { OverflowMenuItem } from '@/components/shared/OverflowMenu';
@@ -43,7 +44,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { BarChart3,
   Plus, Pencil, Search, X, Trash2, CalendarDays, Users,
   CheckCircle2, AlertTriangle, Clock, ClipboardList, UserCheck,
-  ArrowUpCircle, ArrowDownCircle, ShieldAlert, Ban, Bell, ShieldCheck,
+  ArrowUpCircle, ArrowDownCircle, ShieldAlert, Ban, Bell,
   ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Filter, Eye, FileText,
   TrendingUp, AlertOctagon, LayoutList, Table2,
   ExternalLink,
@@ -59,8 +60,13 @@ interface SystemUser { id: string; name: string; email?: string; role?: string; 
 import { logCreate, logUpdate, logDelete } from '@/lib/activity-logger';
 import { toast } from 'sonner';
 import { apiFetch } from '@/lib/api-fetch';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useFollowUpsList, useEmployees, useDashboardUsers } from '@/hooks/use-queries';
+// §UNIFIED-NOTIFICATIONS-FINAL (Improvement 3) — cross-month deep links.
+import {
+  planFollowUpsLocateAdoption,
+  type FollowUpsLocateResponse,
+} from '@/lib/followups-locate';
 import { invalidateDomain } from '@/lib/cache/invalidation';
 import { useAppStore } from '@/lib/store';
 import { addDays, todayDayKey, currentMonthKey } from '@/lib/date-utils';
@@ -133,7 +139,9 @@ const ACTION_OPTIONS = [
 const SCORE_MAP: Record<string, number> = { low: 1, medium: 3, high: 5, critical: 10 };
 
 /** §P1-FIX — server pagination metadata. Always present, and the page
- *  fields are always numbers: the API has no "return everything" mode. */
+ *  fields are always numbers: numeric sizes are capped at 50; the
+ *  'all' sentinel is resolved server-side to its documented safety cap
+ *  (§PAGINATION-ALL) and echoed as the effective meta.pageSize. */
 interface FollowUpsPageMeta {
   month: string | null;
   count: number;
@@ -151,62 +159,9 @@ interface FollowUpsPageMeta {
   };
 }
 
-/** §P1-FIX — the pagination footer, shared by the table and card
- *  views. Renders only when totalPages > 1 (single-page datasets show
- *  nothing). Page transitions request ONLY the target page. */
-function PaginationFooter({ meta, setPage, locale }: {
-  meta: FollowUpsPageMeta;
-  setPage: (page: number) => void;
-  locale: 'ar' | 'en';
-}) {
-  const totalPages = meta.totalPages;
-  const page = meta.page;
-  return (
-    <div className="flex items-center justify-between gap-3 mt-3 pt-3 border-t border-slate-700/40">
-      <p className="text-slate-500 text-xs">
-        <T>صفحة </T>{formatInteger(page, locale)} <T>من</T> {formatInteger(totalPages, locale)} <T>— إجمالي</T> {formatInteger(meta.total, locale)} <T>متابعة</T>
-      </p>
-      <div className="flex items-center gap-1.5">
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={page <= 1}
-          onClick={() => { if (page > 1) setPage(page - 1); }}
-          className="text-slate-300 hover:text-white border-slate-600"
-        >
-          <ChevronLeft className="size-3.5" />
-        </Button>
-        {[...Array(Math.min(5, totalPages))].map((_, i) => {
-          let pageNum: number;
-          if (totalPages <= 5) pageNum = i + 1;
-          else if (page <= 3) pageNum = i + 1;
-          else if (page >= totalPages - 2) pageNum = totalPages - 4 + i;
-          else pageNum = page - 2 + i;
-          return (
-            <button
-              key={pageNum}
-              onClick={() => setPage(pageNum)}
-              className={`w-8 h-8 rounded text-xs transition ${pageNum === page
-                ? 'bg-brand-500/20 text-brand-300 border-brand-500/30'
-                : 'text-slate-400 hover:text-white border-slate-600/50'} border`}
-            >
-              {formatInteger(pageNum, locale)}
-            </button>
-          );
-        })}
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={page >= totalPages}
-          onClick={() => { if (page < totalPages) setPage(page + 1); }}
-          className="text-slate-300 hover:text-white border-slate-600"
-        >
-          <ChevronRight className="size-3.5" />
-        </Button>
-      </div>
-    </div>
-  );
-}
+// §PAGINATION-ALL — the page-size options, Travel's [25, 50, 100] plus
+// the 'all' sentinel (resolved server-side to a hard safety cap).
+const FOLLOW_UPS_PAGE_SIZE_OPTIONS: PageSizeOption[] = [25, 50, 100, 'all'];
 
 /** §I18N-BOUNDARY — enum-label maps are locale-aware [ar, en] tuples;
  *  the value picked by `locale` at the render site. Unknown codes
@@ -454,9 +409,11 @@ export default function FollowUpsPage() {
   // ═══ DATA (§PERF-FOLLOWUPS) — the period-bounded request. The period
   //  (selected month, or an explicit date range) is part of the query
   //  identity, so periods never overwrite each other's cached snapshot
-  //  and the server returns ONLY the selected period's records (plus
-  //  the cross-month canonical attention set).
-  const [page, setPage] = useState(1);
+  //  and the server returns ONLY the selected period's records.
+  // §PAGINATION-ALL — page + page-size state through the SHARED hook
+  // (size change always resets to page 1; filter changes reset below
+  // via the existing filterKey guard, which calls setPage(1)).
+  const { page, pageSize: pageSizeChoice, setPage, setPageSize } = usePaginationState({ defaultPageSize: 50 });
 
   // §P1-FIX — search is now a SERVER filter, so it must not fire one
   // request per keystroke: the value sent to the server trails the
@@ -499,7 +456,7 @@ export default function FollowUpsPage() {
     (startDate || endDate) ? { start: startDate, end: endDate } : null,
     canView,
     page,
-    50,
+    pageSizeChoice,
     serverFilters,
   );
   const employeesQuery = useEmployees(canView);
@@ -532,7 +489,7 @@ export default function FollowUpsPage() {
     (startDate || endDate) ? { start: startDate, end: endDate } : null,
     highlightMissing,
     1,
-    50,
+    pageSizeChoice,
     locateFilters,
   );
   const located = locateQuery.data;
@@ -542,15 +499,96 @@ export default function FollowUpsPage() {
     if (found && typeof locatedPage === 'number' && locatedPage !== page) setPage(locatedPage);
   }
 
+  // ═══ §UNIFIED-NOTIFICATIONS-FINAL (Improvement 3) — CROSS-MONTH
+  //     deep links. The locate query above searches the SELECTED
+  //     period; a record linked from Home / the notification center /
+  //     search may live in ANOTHER month, where it can never be found
+  //     (lookup is period-bounded — the 50-record contract). When the
+  //     locate query settles WITHOUT the record, ONE period-resolve
+  //     request asks /api/follow-ups/locate for the record's month and
+  //     its filter-relevant fields; the pure planner
+  //     (planFollowUpsLocateAdoption) then adopts that month and clears
+  //     ONLY what would exclude the record — the active filters that
+  //     fail it (the same field comparisons and canonical predicates
+  //     the server applies) and a custom date range that does not hold
+  //     it (a range overrides the month in the list request). The page
+  //     state change re-runs the normal flow — the containing-page
+  //     adoption above then lands on the right page and the shared
+  //     highlight hook reveals the record.
+  //
+  //     ONE attempt per highlight intent. The guard is STATE, not a
+  //     ref: React may discard an interrupted render, and a ref write
+  //     would outlive it while the state update is dropped — the single
+  //     attempt would be silently consumed. State is transactional
+  //     with the render. The guard resets when the intent clears, so
+  //     the same record can be deep-linked again later. No navigation
+  //     loops; an unknown / out-of-scope / unusable-date answer gives
+  //     up quietly (the highlight hook's bounded timeout clears it).
+  const [locateAttemptedFor, setLocateAttemptedFor] = useState<string | null>(null);
+  if (locateAttemptedFor !== null && !navHighlightId) setLocateAttemptedFor(null);
+  const locateSettledWithoutRecord = Boolean(
+    navHighlightId && located && !locateQuery.isFetching
+    && !located.followUps.some((item) => item.id === navHighlightId),
+  );
+  const monthLocateReady = canView
+    && locateSettledWithoutRecord
+    && locateAttemptedFor !== navHighlightId;
+  const monthLocateQuery = useQuery({
+    queryKey: ['followUps-locate', navHighlightId],
+    queryFn: () => apiFetch<FollowUpsLocateResponse>(
+      `/api/follow-ups/locate?id=${encodeURIComponent(navHighlightId!)}`,
+    ),
+    enabled: monthLocateReady,
+    staleTime: 0,
+    retry: 1,
+  });
+  const monthLocate = monthLocateQuery.data;
+  if (monthLocateReady && monthLocate) {
+    // One adoption per navigation intent (the same render-adjust
+    // pattern as the page adoption above; both updates batch).
+    setLocateAttemptedFor(navHighlightId);
+    const plan = planFollowUpsLocateAdoption(monthLocate, month, {
+      status: statusFilter,
+      type: typeFilter,
+      priority: priorityFilter,
+      department: deptFilter,
+      q: debouncedSearch,
+      overdue: overdueOnly,
+      dueToday: dueTodayOnly,
+    }, (startDate || endDate) ? { start: startDate, end: endDate } : null);
+    if (plan.adoptMonth || plan.clearRange || Object.values(plan.clear).some(Boolean)) {
+      setFollowUpsView((s) => ({
+        ...s,
+        month: plan.adoptMonth ?? s.month,
+        // A custom range overrides the month in the list request — it is
+        // cleared exactly when it does not hold the record.
+        startDate: plan.clearRange ? '' : s.startDate,
+        endDate: plan.clearRange ? '' : s.endDate,
+        statusFilter: plan.clear.status ? 'all' : s.statusFilter,
+        typeFilter: plan.clear.type ? 'all' : s.typeFilter,
+        priorityFilter: plan.clear.priority ? 'all' : s.priorityFilter,
+        deptFilter: plan.clear.department ? 'all' : s.deptFilter,
+        overdueOnly: plan.clear.overdue ? false : s.overdueOnly,
+        dueTodayOnly: plan.clear.dueToday ? false : s.dueTodayOnly,
+      }));
+      if (plan.clear.q) setSearch('');
+      // Page resets to 1 through the filterKey adjust above; the
+      // located month's containing page is adopted by the locate
+      // query once it re-runs with the new period token.
+    }
+    // Nothing to adopt (unknown / out-of-scope / unusable date) → the
+    // shared highlight hook expires the intent after its bounded
+    // timeout (the pre-existing quiet give-up).
+  }
+
   // §5.2 — server pagination metadata (always present since the fix).
   const meta = followUpsQuery.data?.meta;
   const employeeRiskScores = followUpsQuery.data?.employeeRiskScores ?? {};
-  // §8/§11 — the AttentionPanel keeps the REAL overdue / due-today
-  // population across ALL months: the server computes it over the same
-  // authorized dataset with the same canonical predicates and ships it
-  // in the SAME response (no second fetch, no different dataset).
-  const attentionOverdue = followUpsQuery.data?.attention.overdue ?? [];
-  const attentionDueToday = followUpsQuery.data?.attention.dueToday ?? [];
+  // §UNIFIED-NOTIFICATIONS-CLEANUP — the cross-month overdue/due-today
+  // payload no longer travels with the list response (its only reader,
+  // the page-level alert bar, is removed). The centralized surfaces
+  // remain: Home's work queue + TODAY strip (/api/home/stats) and the
+  // global notification center.
   const employees = employeesQuery.data ?? [];
   const systemUsers = systemUsersQuery.data ?? [];
   // Full-page skeleton ONLY when there is no snapshot to show (§11).
@@ -582,7 +620,11 @@ export default function FollowUpsPage() {
   // dialog on this page; it runs through the SAME unified reporting
   // architecture (registry + runner + ReportView) as every report.
   const [reportOpen, setReportOpen] = useState(false);
-  const [reportMode, setReportMode] = useState<'employee' | 'flat' | 'monitoring'>('employee');
+  // §REPORT-WORKSPACE (Reports UX redesign) — the three follow-ups
+  // report modes render inside ONE dedicated workspace component
+  // (large dialog, per-mode presentations, print lifecycle ownership).
+  // reportMode lives INSIDE the workspace (persisted per user), so
+  // reopening after a print lands back on the same mode + filters.
 
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<FollowUp | null>(null);
@@ -630,14 +672,6 @@ export default function FollowUpsPage() {
   }, [highlightId, loading, followUps]);
 
   const todayStr = getTodayStr();
-  // §8/§26 — the SAME canonical isDueToday / isOverdueFollowUp
-  // predicates the dashboard and performance-intelligence use — now
-  // applied SERVER-side over the full authorized population (not just
-  // the displayed month), so this panel still counts an overdue
-  // follow-up created in a previous month. The server sorts overdue
-  // oldest-due first (the pre-existing page order).
-  const todaysFollowUps = attentionDueToday;
-  const overdueFollowUps = attentionOverdue;
 
   // ═══ Departments ═══
   const departmentList = useMemo(() => {
@@ -782,7 +816,8 @@ export default function FollowUpsPage() {
     setIsDialogOpen(true);
   };
 
-  // AttentionPanel: reuses the same edit form for the ⋮ action.
+  // The shared edit-form builder (openEdit + the details dialog's
+  // edit/ CAPA actions all route through it).
   const formFromFollowUp = (item: FollowUp) => {
     const empName = employeeNameById.get(item.employeeId) || '';
     return {
@@ -977,74 +1012,16 @@ export default function FollowUpsPage() {
         }
       />
 
-      {/* ═══ §8 Follow-up alerts — STRUCTURED items (icon · title ·
-          employee · issue · status · date · action), mobile-stacked.
-          Never one crowded horizontal line of names again. ═══ */}
-      <AnimatePresence>
-        {(todaysFollowUps.length > 0 || overdueFollowUps.length > 0) && (
-          <AttentionPanel
-            title={translateUIText('متابعات تحتاج انتباه', locale)}
-            icon={<Bell className="size-3.5 text-amber-300" />}
-            subtitle={`${formatInteger(todaysFollowUps.length, locale)} ${translateUIText('اليوم', locale)} · ${formatInteger(overdueFollowUps.length, locale)} ${translateUIText('متأخرة', locale)}`}
-            persistKey="followUpsAttention"
-            groups={[
-              { key: 'overdue', label: translateUIText('متأخرة', locale), count: overdueFollowUps.length },
-              { key: 'due', label: translateUIText('مستحقة اليوم', locale), count: todaysFollowUps.length },
-            ]}
-            emptyState={{
-              icon: <CheckCircle2 className="size-7 text-emerald-500/50 mb-2" />,
-              title: translateUIText('لا توجد متابعات متأخرة أو مستحقة اليوم', locale),
-              description: translateUIText('كل المتابعات في الموعد.', locale),
-            }}
-            items={[
-              ...overdueFollowUps.map((f) => {
-                const empName = f.employeeName || employeeNameById.get(f.employeeId) || translateUIText('غير معروف', locale);
-                return {
-                  id: f.id,
-                  severity: f.priorityLevel === 'critical' ? 'critical' : 'urgent',
-                  groupKey: 'overdue',
-                  primary: empName,
-                  secondary: f.subject || translateUIText(resolveTypeLabel(f.followUpType), locale) || f.followUpType,
-                  trailing: f.nextFollowUpDate && (
-                    <span className="flex items-center gap-1">
-                      <Clock className="size-2.5" /> {f.nextFollowUpDate}
-                    </span>
-                  ),
-                  onClick: () => setViewingItem(f),
-                  overflowItems: [
-                    { key: 'view', label: translateUIText('عرض التفاصيل', locale), icon: <Eye className="size-3.5" />, onSelect: () => setViewingItem(f) },
-                    { key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3.5" />, separatorBefore: true, onSelect: () => openEdit(f) },
-                    { key: 'capa', label: translateUIText('إنشاء CAPA', locale), icon: <ShieldCheck className="size-3.5" />, separatorBefore: true, onSelect: () => openCapaFromFollowUp(f) },
-                  ],
-                } satisfies AttentionItem;
-              }),
-              ...todaysFollowUps
-                .filter((f) => !overdueFollowUps.some((o) => o.id === f.id))
-                .map((f) => {
-                  const empName = f.employeeName || employeeNameById.get(f.employeeId) || translateUIText('غير معروف', locale);
-                  return {
-                    id: f.id,
-                    severity: 'warning',
-                    groupKey: 'due',
-                    primary: empName,
-                    secondary: f.subject || translateUIText(resolveTypeLabel(f.followUpType), locale) || f.followUpType,
-                    trailing: f.nextFollowUpDate && (
-                      <span className="flex items-center gap-1">
-                        <Clock className="size-2.5" /> <T>اليوم</T>
-                      </span>
-                    ),
-                    onClick: () => setViewingItem(f),
-                    overflowItems: [
-                      { key: 'view', label: translateUIText('عرض التفاصيل', locale), icon: <Eye className="size-3.5" />, onSelect: () => setViewingItem(f) },
-                      { key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3.5" />, separatorBefore: true, onSelect: () => openEdit(f) },
-                      { key: 'capa', label: translateUIText('إنشاء CAPA', locale), icon: <ShieldCheck className="size-3.5" />, separatorBefore: true, onSelect: () => openCapaFromFollowUp(f) },
-                    ],
-                  } satisfies AttentionItem;
-                }),
-            ]}
-          />
-        )}
-      </AnimatePresence>
+      {/* ═══ §UNIFIED-NOTIFICATIONS-CLEANUP — the page-level "متابعات
+          تحتاج انتباه" alert bar was REMOVED here (it duplicated the
+          centralized surfaces and forced the list API to serialize the
+          full cross-month attention population on every request).
+          Overdue/due-today access now flows through the existing
+          centralized experience only: Home's work queue + TODAY strip
+          (deep-links into this page's overdue/due-today chips), the
+          global notification center, and this page's own filter chips.
+          Layout spacing is owned by the parent `space-y-5` — no
+          placeholder was left behind. ═══ */}
 
       {/* Subtle background-revalidation state — the snapshot above
           stays visible; this never blocks the UI (§10/§32). */}
@@ -1392,11 +1369,22 @@ export default function FollowUpsPage() {
               </div>
             </CardContent>
           </Card>
-          {/* ═══ §P1-FIX — server-side pagination controls (shared
-              component; the card view renders the same footer). ═══ */}
-          {meta?.totalPages && meta.totalPages > 1 && (
-            <PaginationFooter meta={meta} setPage={setPage} locale={locale} />
-          )}
+          {/* ═══ §PAGINATION-ALL — the unified pagination bar (Travel's
+              design, shared component): range + page-size selector incl.
+              the server-capped 'all' sentinel + full navigation window.
+              Server-authoritative values; loading/disabled states
+              handled inside the bar. ═══ */}
+          <DataPaginationBar
+            page={meta?.page ?? 1}
+            totalPages={meta?.totalPages ?? 1}
+            total={meta?.total ?? 0}
+            pageSize={meta?.pageSize ?? 50}
+            pageSizeChoice={pageSizeChoice}
+            pageSizeOptions={FOLLOW_UPS_PAGE_SIZE_OPTIONS}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+            loading={revalidating}
+          />
         </motion.div>
       ) : (
         /* ═══ CARD VIEW ═══ */
@@ -1616,12 +1604,19 @@ export default function FollowUpsPage() {
               </motion.div>
             );
           })}
-          {/* ═══ §P1-FIX — the pager serves BOTH views (the card view had
-              none; with server-side pagination as the default it must be
-              reachable from every view mode). ═══ */}
-          {meta?.totalPages && meta.totalPages > 1 && (
-            <PaginationFooter meta={meta} setPage={setPage} locale={locale} />
-          )}
+          {/* ═══ §PAGINATION-ALL — the same unified bar serves the card
+              view (identical state, one request per interaction). ═══ */}
+          <DataPaginationBar
+            page={meta?.page ?? 1}
+            totalPages={meta?.totalPages ?? 1}
+            total={meta?.total ?? 0}
+            pageSize={meta?.pageSize ?? 50}
+            pageSizeChoice={pageSizeChoice}
+            pageSizeOptions={FOLLOW_UPS_PAGE_SIZE_OPTIONS}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+            loading={revalidating}
+          />
         </motion.div>
       )}
 
@@ -2018,60 +2013,22 @@ export default function FollowUpsPage() {
         loading={deleteLoading}
         onConfirm={async () => { if (deletingId) await handleDelete(deletingId); }}
       />
-      {/* ── §24 FOLLOW-UPS REPORT — deterministic analytics over the
-          canonical data via the unified reporting architecture. Filters
-          (employee/team/department/month/range/type/status) run
-          SERVER-SIDE and respect the caller's data scope. ── */}
-      <Dialog open={reportOpen} onOpenChange={setReportOpen}>
-        <DialogContent className="max-w-6xl max-h-[92vh] overflow-y-auto backdrop-blur-xl bg-slate-900 border-slate-700">
-          <DialogHeader>
-            <DialogTitle className="text-white flex items-center gap-2">
-              <BarChart3 className="size-5 text-brand-400" />
-              <T>تقرير المتابعات</T>
-            </DialogTitle>
-            <DialogDescription className="text-slate-400">
-              <T>تحليل حتمي من البيانات الفعلية — بدون أي استنتاجات افتراضية</T>
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-700/60 bg-slate-950/40 p-1 max-w-full">
-            <button
-              type="button"
-              onClick={() => setReportMode('employee')}
-              className={`px-3 py-1.5 text-xs rounded-md transition-colors ${reportMode === 'employee' ? 'bg-brand-500/20 text-brand-300' : 'text-slate-400 hover:text-slate-200'}`}
-            >
-              <T>مجمّع حسب الموظف</T>
-            </button>
-            <button
-              type="button"
-              onClick={() => setReportMode('flat')}
-              className={`px-3 py-1.5 text-xs rounded-md transition-colors ${reportMode === 'flat' ? 'bg-brand-500/20 text-brand-300' : 'text-slate-400 hover:text-slate-200'}`}
-            >
-              <T>تفصيلي</T>
-            </button>
-            <button
-              type="button"
-              onClick={() => setReportMode('monitoring')}
-              className={`px-3 py-1.5 text-xs rounded-md transition-colors ${reportMode === 'monitoring' ? 'bg-brand-500/20 text-brand-300' : 'text-slate-400 hover:text-slate-200'}`}
-            >
-              <T>نشاط الرصد</T>
-            </button>
-          </div>
-          {reportMode === 'employee' ? (
-            <ReportView reportId="follow-ups-employee" insufficientBelow={5} />
-          ) : reportMode === 'flat' ? (
-            <ReportView reportId="follow-ups" insufficientBelow={5} />
-          ) : (
-            <ReportView reportId="follow-ups-monitoring" insufficientBelow={5} />
-          )}
-        </DialogContent>
-      </Dialog>
+      {/* ── §24 FOLLOW-UPS REPORT — the dedicated reporting workspace
+          (Reports UX redesign): large dialog, record-level detailed
+          mode, employee-level aggregated mode with expandable details,
+          monitoring-process mode, and a print lifecycle that closes
+          this dialog before the print preview opens. ── */}
+      {reportOpen && (
+        <FollowUpsReportWorkspace onClose={() => setReportOpen(false)} />
+      )}
 
     </div>
   );
 }
 // ══════════════════════════════════════════════════════════════
-//  FollowUpAlertItem — REMOVED (§X refactor): all "mتابعات تحتاج
-//  انتباه" UI now flows through the system-wide <AttentionPanel>.
-//  The 3-column card grid wasted vertical space and duplicated the
-//  design language across other attention surfaces.
+//  FollowUpAlertItem — REMOVED (§X refactor); the page-level
+//  "متابعات تحتاج انتباه" AttentionPanel bar was REMOVED too
+//  (§UNIFIED-NOTIFICATIONS-CLEANUP): the centralized surfaces
+//  (Home work queue · TODAY strip · notification center) own
+//  overdue/due-today access now.
 // ══════════════════════════════════════════════════════════════

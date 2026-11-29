@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getById, updateRecord, deleteRecord } from '@/lib/db';
 import { asScopeViewer, employeeInScope } from '@/lib/scope/server';
 import { assertSimpleValueIsActive } from '@/lib/master-data/simple-lists';
+import { isResolutionStatus } from '@/lib/metrics/followUpMetrics';
 import {
   assertAttachableEvidenceImages,
   projectLegacyEvidenceFields,
@@ -74,6 +75,26 @@ export async function PUT(
     if (body.priorityLevel !== undefined) {
       updateData.priorityLevel = body.priorityLevel;
       updateData.score = SCORE_MAP[body.priorityLevel] || 3;
+    }
+
+    // ── §FOLLOW-UP-RESOLUTION — the ACTUAL closure timestamp ──
+    // `closedAt` is stamped by the SERVER at the moment the status
+    // transitions INTO a resolution status (resolved/closed). It is
+    // never derived from `updatedAt` (any edit would pollute it) and
+    // never backfilled — legacy records stay "Not resolved". Reopening
+    // (out of the resolution statuses) clears it; a resolved↔closed
+    // move keeps the FIRST closure (the resolution moment). Cancelled
+    // is an abort, not a resolution — it never stamps one.
+    {
+      const oldStatus = typeof existing.status === 'string' ? existing.status : '';
+      const newStatus = typeof updateData.status === 'string' ? updateData.status : oldStatus;
+      if (newStatus !== oldStatus) {
+        if (isResolutionStatus(newStatus) && !isResolutionStatus(oldStatus)) {
+          updateData.closedAt = new Date().toISOString();
+        } else if (!isResolutionStatus(newStatus) && isResolutionStatus(oldStatus)) {
+          updateData.closedAt = null;
+        }
+      }
     }
 
     // ── §EVIDENCE-ITEMS — normalized multi-item evidence; the legacy

@@ -1,27 +1,65 @@
 // ══════════════════════════════════════════════════════════════
-//  Report Runner — Follow-ups (Qnalys milestone §24/§25)
+//  Report Runner — Follow-ups (Qnalys milestone §24/§25 · REDESIGNED
+//  by the Global Fix task · Part 3 into an analytical management report)
 //
 //  DETERMINISTIC reporting over the canonical followUps store:
 //    • every number derives from real stored records via the
 //      canonical metric predicates (lib/metrics/followUpMetrics) —
 //      the SAME helpers the dashboard and the page use;
-//    • NO LLM/AI, no invented "smart" conclusions — patterns come
-//      from arithmetic on the filtered dataset;
+//    • NO LLM/AI, no invented "smart" conclusions — every pattern in
+//      the analytics payload is arithmetic on the filtered dataset
+//      and carries its own numbers;
 //    • insufficient data is reported honestly (empty rows + zero
-//      metrics), and the UI shows "بيانات غير كافية للتحليل".
+//      metrics + "بيانات غير كافية"); missing data is NEVER zero.
+//
+//  §DATA-SEMANTICS (unchanged): Daily Follow-up is the internal
+//  Quality-team process for monitoring EMPLOYEES — the monitored
+//  employee (employeeId) is the SUBJECT; the monitoring actor
+//  (createdById) is a different person; responsiblePerson is the
+//  operational owner and is NOT part of these reports (removed per
+//  the redesign spec). No customer/prospect/lead concept exists here.
+//
+//  §RESOLUTION-TIME — closedAt − createdAt through the canonical
+//  followUpResolutionMs gates (resolution status + real stamps +
+//  closedAt ≥ createdAt). Unmeasurable ⇒ null ⇒ "لم تُحل" — never a
+//  fabricated duration from updatedAt or the generation date.
+//
+//  §RISK (Global Fix · Part 4) — the canonical Risk Engine
+//  (lib/metrics computeRisk — the ONLY formula in the system)
+//  applied to the FOLLOW-UP-DOMAIN inputs of the report's own scope:
+//  open / high-priority / critical follow-up counts + the repeated
+//  issue flag, counted with the SAME shapes lib/risk-intelligence/
+//  factors.ts uses (the report period replaces that rolling 30-day
+//  window as the counting window — documented scope adaptation).
+//  This is explicitly the follow-up-domain risk WITHIN THE REPORT
+//  PERIOD — presented as such, never as the employee's overall
+//  Risk Center score (which aggregates every risk domain).
+//
+//  §DYNAMIC-LABELS (Global Fix · Part 5) — follow-up TYPE labels
+//  resolve through the master-data vocabulary (getSimpleListLabels —
+//  the canonical server resolver the Employee-360 and risk-trace
+//  routes use), falling back to the static historical map, then to
+//  the verbatim stored value. Renamed categories keep their meaning;
+//  deactivated ones keep resolving; raw keys never reach a report.
 //
 //  Two registered shapes (one data path):
 //    • follow-ups            — one row per follow-up record
-//    • follow-ups-employee   — one row per EMPLOYEE (status
-//      distribution, completion/overdue rates, repeated issues)
+//    • follow-ups-employee   — one row per EMPLOYEE (records, main
+//      categories, recurrence, resolution, risk)
 // ══════════════════════════════════════════════════════════════
 
-import { presentStatus, presentSystemOrVerbatim } from '@/lib/i18n/presentation';
 import { getAll } from '@/lib/db';
 import type { FollowUp } from '@/types';
 import {
-  isActiveFollowUp, isTerminalFollowUp, isOverdueFollowUp, followUpOverdueDays,
+  isActiveFollowUp,
+  followUpResolutionMs,
 } from '@/lib/metrics/followUpMetrics';
+import {
+  computeRisk,
+  levelForScore,
+  type RiskLevel,
+} from '@/lib/metrics/riskMetrics';
+import { getSimpleListLabels } from '@/lib/master-data/simple-lists';
 import { applyEmployeeScope } from '../scope';
 import type { ResolvedReportRequest } from '../scope';
 import { loadEmployeeOrgRefs, employeeMatchesSearch, type EmployeeOrgRef } from '../employee-org';
@@ -29,7 +67,7 @@ import type { ReportDataModeInfo, ReportRunnerResult } from '../types';
 
 export const FOLLOW_UPS_SOURCE = 'followUps';
 
-/** Arabic labels for the canonical status vocabulary. */
+/** Arabic labels for the canonical status vocabulary (internal — statuses are NOT printed). */
 export const FOLLOW_UP_STATUS_LABELS: Record<string, string> = {
   open: 'مفتوحة',
   under_review: 'قيد المراجعة',
@@ -39,7 +77,14 @@ export const FOLLOW_UP_STATUS_LABELS: Record<string, string> = {
   cancelled: 'ملغاة',
 };
 
-/** Arabic labels for the follow-up types. */
+/**
+ * §DYNAMIC-LABELS — the STATIC historical fallback for follow-up type
+ * labels (the seed vocabulary). The runner resolves labels through the
+ * master-data table FIRST (getSimpleListLabels) so administrator
+ * renames/additions always present correctly; this map only covers a
+ * missing/unavailable table, and unknown keys fall through to the
+ * verbatim stored value (legacy free-text keeps its meaning).
+ */
 export const FOLLOW_UP_TYPE_LABELS: Record<string, string> = {
   quality: 'جودة',
   behavior: 'سلوك',
@@ -53,21 +98,76 @@ export const FOLLOW_UP_TYPE_LABELS: Record<string, string> = {
   other: 'أخرى',
 };
 
+/** Priority is a canonical enum (not master-data) — static Arabic labels. */
+export const FOLLOW_UP_PRIORITY_LABELS: Record<string, string> = {
+  low: 'منخفضة',
+  medium: 'متوسطة',
+  high: 'عالية',
+  critical: 'حرجة',
+};
+
+/** Canonical risk-level vocabulary (RISK_LEVEL_BANDS classification). */
+export const RISK_LEVEL_AR: Record<RiskLevel, string> = {
+  low: 'منخفض',
+  medium: 'متوسط',
+  high: 'مرتفع',
+  critical: 'حرج',
+};
+
 export function followUpStatusLabel(status: string | null | undefined): string {
   if (!status) return '—';
-  // §PRESENTATION-BOUNDARY — unknown status keys resolve to the safe
-  // generic label; the raw key never reaches a report row.
-  return FOLLOW_UP_STATUS_LABELS[status] ?? presentStatus(status, 'ar');
+  return FOLLOW_UP_STATUS_LABELS[status] ?? status;
 }
 
-export function followUpTypeLabel(type: string | null | undefined): string {
-  if (!type) return 'أخرى';
-  // §PRESENTATION-BOUNDARY — known type keys resolve canonically;
-  // legacy free-text values stay verbatim, record ids never render.
-  return FOLLOW_UP_TYPE_LABELS[type] ?? presentSystemOrVerbatim(type, 'ar');
+/**
+ * The type label with the full resolution chain (§DYNAMIC-LABELS):
+ * DB current label → static historical map → verbatim stored value.
+ */
+export function followUpTypeLabelFromLabels(
+  type: string | null | undefined,
+  dbLabels: Readonly<Record<string, string>> | undefined,
+): string {
+  if (!type) return FOLLOW_UP_TYPE_LABELS.other;
+  if (dbLabels?.[type]) return dbLabels[type];
+  if (FOLLOW_UP_TYPE_LABELS[type]) return FOLLOW_UP_TYPE_LABELS[type];
+  return type; // legacy free-text — verbatim, never invented
 }
 
-/** One flat report row: one stored follow-up, employee-annotated. */
+export function followUpPriorityLabel(priority: string | null | undefined): string {
+  if (!priority) return FOLLOW_UP_PRIORITY_LABELS.low;
+  return FOLLOW_UP_PRIORITY_LABELS[priority] ?? priority;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  §RESOLUTION-TIME presentation — one consistent unit policy:
+//    < 1 h → "أقل من ساعة" · < 24 h → hours · ≥ 24 h → Arabic-plural days
+// ─────────────────────────────────────────────────────────────
+
+export function followUpResolutionLabel(ms: number | null): string {
+  if (ms === null) return 'لم تُحل';
+  const hours = ms / 3_600_000;
+  if (hours < 1) return 'أقل من ساعة';
+  if (hours < 24) return `${Math.round(hours)} ساعة`;
+  const days = Math.floor(hours / 24);
+  if (days === 1) return 'يوم واحد';
+  if (days === 2) return 'يومان';
+  if (days <= 10) return `${days} أيام`;
+  return `${days} يوماً`;
+}
+
+/** Fractional days (1 decimal) — the ANALYTICS unit for avg/median/min/max. */
+function resolutionDaysFractional(ms: number): number {
+  return Math.round((ms / 86_400_000) * 10) / 10;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  One flat report row: one stored follow-up, employee-annotated.
+//  §REPORT-FIELDS — the four operational fields the redesign REMOVES
+//  (nextFollowUpDate / overdueDays / status-as-column / responsible)
+//  no longer exist here; status stays as an internal key so the
+//  resolution metrics stay verifiable, and never prints.
+// ─────────────────────────────────────────────────────────────
+
 export interface FollowUpReportRow {
   id: string;
   employeeId: string;
@@ -75,16 +175,31 @@ export interface FollowUpReportRow {
   department: string | null;
   team: string | null;
   date: string;
-  /** Human-readable type label (Arabic). */
+  /** Raw stored category key (grouping identity). */
+  typeKey: string;
+  /** Human-readable category label (§DYNAMIC-LABELS chain). */
   type: string;
   subject: string;
-  /** Human-readable status label (Arabic). */
-  status: string;
+  /** The recorded problem description (detailedDescription). */
+  description: string;
+  /** Recorded observations — positive/negative notes, labeled. */
+  observations: string;
+  /** Raw stored priority key (internal). */
+  priorityKey: string;
+  /** Human-readable priority label. */
   priority: string;
-  nextFollowUpDate: string | null;
-  /** Canonical overdue days (0 for non-overdue). */
-  overdueDays: number;
-  responsible: string | null;
+  /** Internal status key (NOT a printed column). */
+  statusKey: string;
+  /** §RESOLUTION — exact duration in ms; null = not measurable. */
+  resolutionMs: number | null;
+  /** §RESOLUTION — floor-days for the table; null = not resolved. */
+  resolutionDays: number | null;
+  /** §RESOLUTION — humanized duration ("3 أيام") or "لم تُحل". */
+  resolutionLabel: string;
+  /** §RISK — canonical computeRisk over THIS row's employee, follow-up-domain, report scope. */
+  riskScore: number;
+  /** Canonical risk-level label (Arabic, RISK_LEVEL_BANDS). */
+  riskLevel: string;
 }
 
 /**
@@ -108,12 +223,71 @@ export function followUpInPeriod(rec: FollowUp, resolved: ResolvedReportRequest)
   return true;
 }
 
-/** Pure filter → rows (scope + department + team + search + status + type + period). */
+/** Compose the observations cell: labeled positive/negative notes. */
+function composeObservations(rec: FollowUp): string {
+  const parts: string[] = [];
+  const positive = typeof rec.positiveNotes === 'string' ? rec.positiveNotes.trim() : '';
+  const negative = typeof rec.negativeNotes === 'string' ? rec.negativeNotes.trim() : '';
+  if (positive) parts.push(`إيجابيات: ${positive}`);
+  if (negative) parts.push(`ملاحظات: ${negative}`);
+  return parts.join('\n');
+}
+
+/**
+ * §RISK — canonical per-employee follow-up-domain risk over the
+ * report's own rows. The counting mirrors lib/risk-intelligence/
+ * factors.ts EXACTLY (open statuses; high/critical by priorityLevel;
+ * repeated = a 0/1 flag per identity) with the report period as the
+ * counting window. computeRisk does the scoring — no second formula.
+ */
+export function buildFollowUpsRiskIndex(
+  rows: ReadonlyArray<Pick<FollowUpReportRow, 'employeeId' | 'typeKey' | 'priorityKey' | 'statusKey'>>,
+): Map<string, { score: number; level: RiskLevel; label: string }> {
+  const inputs = new Map<string, {
+    open: number; high: number; critical: number; repeated: number;
+    typeCounts: Map<string, number>;
+  }>();
+  for (const row of rows) {
+    let input = inputs.get(row.employeeId);
+    if (!input) {
+      input = { open: 0, high: 0, critical: 0, repeated: 0, typeCounts: new Map() };
+      inputs.set(row.employeeId, input);
+    }
+    if (isActiveFollowUp({ status: row.statusKey })) input.open += 1;
+    // factors.ts counts high/critical by STORED priorityLevel (any status).
+    if (row.priorityKey === 'high') input.high += 1;
+    if (row.priorityKey === 'critical') input.critical += 1;
+    input.typeCounts.set(row.typeKey, (input.typeCounts.get(row.typeKey) ?? 0) + 1);
+  }
+  const index = new Map<string, { score: number; level: RiskLevel; label: string }>();
+  for (const [employeeId, input] of inputs) {
+    // factors.ts repeated semantics: ONE flag per identity — any type
+    // occurring more than once inside the counting window.
+    const repeated = [...input.typeCounts.values()].some((c) => c > 1) ? 1 : 0;
+    const { score } = computeRisk({
+      delayCount: 0, absenceCount: 0, qualityCount: 0, hrCount: 0,
+      openFollowUpCount: input.open,
+      highPriorityFollowUpCount: input.high,
+      criticalFollowUpCount: input.critical,
+      openComplaintCount: 0,
+      repeatedIssueCount: repeated,
+      openCapaCount: 0, overdueCapaCount: 0, criticalCapaCount: 0, reopenedCapaCount: 0,
+    });
+    const level = levelForScore(score);
+    index.set(employeeId, { score, level, label: RISK_LEVEL_AR[level] });
+  }
+  return index;
+}
+
+/**
+ * Pure filter → rows (scope + department + team + search + status + type + period),
+ * annotated with resolution + per-employee canonical risk.
+ */
 export function filterFollowUpRecords(
   records: ReadonlyArray<FollowUp>,
   employees: ReadonlyArray<EmployeeOrgRef>,
   resolved: ResolvedReportRequest,
-  now: Date = new Date(),
+  typeLabels?: Readonly<Record<string, string>>,
 ): FollowUpReportRow[] {
   const scopedEmployees = applyEmployeeScope(
     employees.filter((e) => employeeMatchesSearch(e, resolved.search)),
@@ -126,7 +300,7 @@ export function filterFollowUpRecords(
   const statusFilter = typeof resolved.filters.status === 'string' && resolved.filters.status ? resolved.filters.status : null;
   const typeFilter = typeof resolved.filters.type === 'string' && resolved.filters.type ? resolved.filters.type : null;
 
-  const rows: FollowUpReportRow[] = [];
+  const base: Array<Omit<FollowUpReportRow, 'riskScore' | 'riskLevel'>> = [];
   for (const rec of records) {
     const emp = byId.get(rec.employeeId);
     if (!emp) continue;
@@ -134,77 +308,90 @@ export function filterFollowUpRecords(
     if (statusFilter && rec.status !== statusFilter) continue;
     if (typeFilter && rec.followUpType !== typeFilter) continue;
 
-    rows.push({
+    const ms = followUpResolutionMs(rec);
+    base.push({
       id: rec.id,
       employeeId: rec.employeeId,
       employeeName: emp.name,
       department: emp.department ?? null,
       team: emp.team ?? null,
       date: rec.date,
-      type: followUpTypeLabel(rec.followUpType),
+      typeKey: rec.followUpType,
+      type: followUpTypeLabelFromLabels(rec.followUpType, typeLabels),
       subject: typeof rec.subject === 'string' ? rec.subject : '',
-      status: followUpStatusLabel(rec.status),
-      priority: rec.priorityLevel ?? 'low',
-      nextFollowUpDate: rec.nextFollowUpDate ?? null,
-      overdueDays: isOverdueFollowUp(rec, now) ? followUpOverdueDays(rec, now) : 0,
-      responsible: (rec as { responsiblePersonName?: string | null }).responsiblePersonName ?? rec.responsiblePerson ?? null,
+      description: typeof rec.detailedDescription === 'string' ? rec.detailedDescription : '',
+      observations: composeObservations(rec),
+      priorityKey: rec.priorityLevel ?? 'low',
+      priority: followUpPriorityLabel(rec.priorityLevel),
+      statusKey: rec.status ?? '',
+      resolutionMs: ms,
+      resolutionDays: ms === null ? null : Math.floor(ms / 86_400_000),
+      resolutionLabel: followUpResolutionLabel(ms),
     });
   }
 
-  rows.sort((a, b) => {
+  base.sort((a, b) => {
     if (a.date !== b.date) return a.date < b.date ? 1 : -1;
     return a.employeeName.localeCompare(b.employeeName, 'ar');
   });
-  return rows;
-}
 
-/** Terminal status labels (the completion side of the vocabulary). */
-const TERMINAL_STATUS_LABELS: ReadonlySet<string> = new Set(['تم الحل', 'مغلقة', 'ملغاة']);
+  // §RISK — one canonical pass over the final filtered rows.
+  const riskIndex = buildFollowUpsRiskIndex(base);
+  return base.map((row) => {
+    const risk = riskIndex.get(row.employeeId);
+    return {
+      ...row,
+      riskScore: risk?.score ?? 0,
+      riskLevel: risk?.label ?? RISK_LEVEL_AR.low,
+    };
+  });
+}
 
 /** Summary metric keys — exactly the declared availableMetrics ids. */
 export function summarizeFollowUps(
   rows: ReadonlyArray<FollowUpReportRow>,
 ): Record<string, number> {
   const total = rows.length;
-  const overdueCount = rows.filter((r) => r.overdueDays > 0).length;
-  // Flat rows carry the Arabic status label; the terminal set is the
-  // label projection of the canonical terminal statuses.
-  const completedCount = rows.filter((r) => TERMINAL_STATUS_LABELS.has(r.status)).length;
-  const completionRate = total > 0 ? Math.round((completedCount / total) * 100) : 0;
-  const overdueRows = rows.filter((r) => r.overdueDays > 0);
-  const avgOverdueDays = overdueRows.length > 0
-    ? Math.round((overdueRows.reduce((s, r) => s + r.overdueDays, 0) / overdueRows.length) * 10) / 10
+  const employees = new Set(rows.map((r) => r.employeeId)).size;
+  const departments = new Set(rows.map((r) => r.department).filter((d): d is string => !!d)).size;
+  const categories = new Set(rows.map((r) => r.typeKey)).size;
+  const measurable = rows.filter((r) => r.resolutionMs !== null);
+  const avgDays = measurable.length > 0
+    ? Math.round(
+        (measurable.reduce((s, r) => s + resolutionDaysFractional(r.resolutionMs!), 0) / measurable.length) * 10,
+      ) / 10
     : 0;
-  const round = (n: number) => Math.round(n * 100) / 100;
   return {
     totalCount: total,
-    completedCount,
-    pendingCount: total - completedCount,
-    overdueCount,
-    completionRate,
-    avgOverdueDays: round(avgOverdueDays),
+    employees,
+    departments,
+    categories,
+    measurableResolutions: measurable.length,
+    unmeasuredCount: total - measurable.length,
+    measurableResolutionPct: total > 0 ? Math.round((measurable.length / total) * 100) : 0,
+    avgResolutionDays: avgDays,
   };
 }
 
-/** One report row per EMPLOYEE with deterministic per-employee patterns. */
+/** One report row per EMPLOYEE — the aggregated analytical view. */
 export interface FollowUpEmployeeReportRow {
   employeeId: string;
   employeeName: string;
   department: string | null;
   team: string | null;
+  /** Follow-up records of this employee within the report scope. */
   followUpCount: number;
-  completedCount: number;
-  overdueCount: number;
-  /** Percent completed of the employee's follow-ups in the period. */
-  completionRate: number;
-  /** Mean overdue days over the employee's OVERDUE follow-ups (0 if none). */
-  avgOverdueDays: number;
-  /** Types with more than one occurrence in the period ("repeated issues"). */
+  /** Top categories "label × count" (multi-line, top 3). */
+  mainCategories: string;
+  /** Category types occurring more than once in the scope (recurrence). */
   repeatedIssues: number;
-  /** Multi-line "type × count" summary for Excel/print. */
-  typesSummary: string;
-  /** Multi-line "status × count" distribution. */
-  statusDistribution: string;
+  /** Measurable resolution durations (resolved/closed with real stamps). */
+  measurableResolutions: number;
+  /** Mean resolution in fractional days over measurable records; null when none. */
+  avgResolutionDays: number | null;
+  /** §RISK — canonical follow-up-domain risk within the report scope. */
+  riskScore: number;
+  riskLevel: string;
 }
 
 /** Pure per-employee aggregation over the SAME verified flat rows. */
@@ -212,8 +399,7 @@ export function groupFollowUpsByEmployee(
   rows: ReadonlyArray<FollowUpReportRow>,
 ): FollowUpEmployeeReportRow[] {
   const byEmployee = new Map<string, FollowUpEmployeeReportRow>();
-  const typeCountByEmployee = new Map<string, Map<string, number>>();
-  const statusCountByEmployee = new Map<string, Map<string, number>>();
+  const labelCountByEmployee = new Map<string, Map<string, number>>();
 
   for (const row of rows) {
     let group = byEmployee.get(row.employeeId);
@@ -224,72 +410,319 @@ export function groupFollowUpsByEmployee(
         department: row.department,
         team: row.team,
         followUpCount: 0,
-        completedCount: 0,
-        overdueCount: 0,
-        completionRate: 0,
-        avgOverdueDays: 0,
+        mainCategories: '',
         repeatedIssues: 0,
-        typesSummary: '',
-        statusDistribution: '',
+        measurableResolutions: 0,
+        avgResolutionDays: null,
+        riskScore: row.riskScore,
+        riskLevel: row.riskLevel,
       };
       byEmployee.set(row.employeeId, group);
     }
     group.followUpCount += 1;
-    if (['تم الحل', 'مغلقة', 'ملغاة'].includes(row.status)) group.completedCount += 1;
-    if (row.overdueDays > 0) group.overdueCount += 1;
+    if (row.resolutionMs !== null) group.measurableResolutions += 1;
 
-    const typeCounts = typeCountByEmployee.get(row.employeeId) ?? new Map<string, number>();
-    typeCounts.set(row.type, (typeCounts.get(row.type) ?? 0) + 1);
-    typeCountByEmployee.set(row.employeeId, typeCounts);
-
-    const statusCounts = statusCountByEmployee.get(row.employeeId) ?? new Map<string, number>();
-    statusCounts.set(row.status, (statusCounts.get(row.status) ?? 0) + 1);
-    statusCountByEmployee.set(row.employeeId, statusCounts);
+    const counts = labelCountByEmployee.get(row.employeeId) ?? new Map<string, number>();
+    counts.set(row.type, (counts.get(row.type) ?? 0) + 1);
+    labelCountByEmployee.set(row.employeeId, counts);
   }
 
   const groups = [...byEmployee.values()];
   for (const g of groups) {
-    g.completionRate = g.followUpCount > 0 ? Math.round((g.completedCount / g.followUpCount) * 100) : 0;
-    const overdueRows = rows.filter((r) => r.employeeId === g.employeeId && r.overdueDays > 0);
-    g.avgOverdueDays = overdueRows.length > 0
-      ? Math.round((overdueRows.reduce((s, r) => s + r.overdueDays, 0) / overdueRows.length) * 10) / 10
-      : 0;
-    const typeCounts = typeCountByEmployee.get(g.employeeId) ?? new Map<string, number>();
-    g.repeatedIssues = [...typeCounts.values()].filter((c) => c > 1).length;
-    g.typesSummary = [...typeCounts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .map(([type, count]) => `${type}: ${count}`)
-      .join('\n');
-    const statusCounts = statusCountByEmployee.get(g.employeeId) ?? new Map<string, number>();
-    g.statusDistribution = [...statusCounts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .map(([status, count]) => `${status}: ${count}`)
-      .join('\n');
+    const counts = labelCountByEmployee.get(g.employeeId) ?? new Map<string, number>();
+    const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    g.mainCategories = sorted.slice(0, 3).map(([type, count]) => `${type}: ${count}`).join('\n');
+    g.repeatedIssues = [...counts.values()].filter((c) => c > 1).length;
+
+    const measurable = rows.filter((r) => r.employeeId === g.employeeId && r.resolutionMs !== null);
+    if (measurable.length > 0) {
+      const totalMs = measurable.reduce((s, r) => s + (r.resolutionMs ?? 0), 0);
+      g.avgResolutionDays = Math.round((totalMs / measurable.length / 86_400_000) * 10) / 10;
+    }
   }
 
   groups.sort((a, b) => {
     if (a.followUpCount !== b.followUpCount) return b.followUpCount - a.followUpCount;
+    if (a.riskScore !== b.riskScore) return b.riskScore - a.riskScore;
     return a.employeeName.localeCompare(b.employeeName, 'ar');
   });
   return groups;
 }
 
-/** Flat report orchestrator — two batched reads, no N+1. */
+// ─────────────────────────────────────────────────────────────
+//  §ANALYTICS — the management payload (server-built, traceable).
+// ─────────────────────────────────────────────────────────────
+
+export interface FollowUpsCategoryParetoRow {
+  type: string;
+  typeKey: string;
+  count: number;
+  sharePct: number;
+  cumulativePct: number;
+}
+
+export interface FollowUpsDepartmentRow {
+  department: string;
+  count: number;
+  sharePct: number;
+  employees: number;
+}
+
+export interface FollowUpsTrendRow {
+  monthKey: string;
+  count: number;
+  topCategory: string | null;
+}
+
+export interface FollowUpsResolutionByGroupRow {
+  group: string;
+  records: number;
+  measurable: number;
+  avgDays: number | null;
+  medianDays: number | null;
+}
+
+export interface FollowUpsInsight {
+  severity: 'info' | 'warning' | 'critical';
+  message: string;
+}
+
+export interface FollowUpsReportAnalytics {
+  scopeNote: string;
+  executive: {
+    totalRecords: number;
+    employees: number;
+    departments: number;
+    categories: number;
+    measurableResolutions: number;
+    measurableResolutionPct: number;
+    avgResolutionDays: number | null;
+    medianResolutionDays: number | null;
+    minResolutionDays: number | null;
+    maxResolutionDays: number | null;
+  };
+  categoryPareto: FollowUpsCategoryParetoRow[];
+  departmentDistribution: FollowUpsDepartmentRow[];
+  monthlyTrend: FollowUpsTrendRow[];
+  resolutionByCategory: FollowUpsResolutionByGroupRow[];
+  resolutionByDepartment: FollowUpsResolutionByGroupRow[];
+  insights: FollowUpsInsight[];
+}
+
+function median(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const raw = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  return Math.round(raw * 10) / 10;
+}
+
+/**
+ * All analytics derive from the SAME verified flat rows (no second
+ * data path). Every insight embeds its own numbers — no unsupported
+ * conclusions; small datasets only produce honestly-scoped findings.
+ */
+export function buildFollowUpsAnalytics(
+  rows: ReadonlyArray<FollowUpReportRow>,
+  groups: ReadonlyArray<FollowUpEmployeeReportRow>,
+  resolved: ResolvedReportRequest,
+): FollowUpsReportAnalytics {
+  const total = rows.length;
+
+  // ── Resolution values (fractional days) over MEASURABLE rows only ──
+  // The row carries the EXACT duration (resolutionMs) — analytics never
+  // re-derives numbers from display labels.
+  const measurableRows = rows.filter((r) => r.resolutionMs !== null);
+  const measurableDayValues = measurableRows.map((r) => resolutionDaysFractional(r.resolutionMs!));
+  const avgResolutionDays = measurableDayValues.length > 0
+    ? Math.round((measurableDayValues.reduce((s, d) => s + d, 0) / measurableDayValues.length) * 10) / 10
+    : null;
+  const medianResolutionDays = median(measurableDayValues);
+  const minResolutionDays = measurableDayValues.length > 0 ? Math.min(...measurableDayValues) : null;
+  const maxResolutionDays = measurableDayValues.length > 0 ? Math.max(...measurableDayValues) : null;
+
+  // ── Category Pareto ──
+  const byType = new Map<string, { type: string; count: number }>();
+  for (const row of rows) {
+    const entry = byType.get(row.typeKey) ?? { type: row.type, count: 0 };
+    entry.count += 1;
+    byType.set(row.typeKey, entry);
+  }
+  const paretoSorted = [...byType.entries()].sort((a, b) => b[1].count - a[1].count);
+  let cumulative = 0;
+  const categoryPareto: FollowUpsCategoryParetoRow[] = paretoSorted.map(([typeKey, { type, count }]) => {
+    const sharePct = total > 0 ? Math.round((count / total) * 1000) / 10 : 0;
+    cumulative = Math.round(Math.min(100, cumulative + sharePct) * 10) / 10;
+    return { type, typeKey, count, sharePct, cumulativePct: cumulative };
+  });
+
+  // ── Department distribution ──
+  const byDept = new Map<string, { count: number; employees: Set<string> }>();
+  for (const row of rows) {
+    const dept = row.department || 'بدون قسم';
+    const entry = byDept.get(dept) ?? { count: 0, employees: new Set<string>() };
+    entry.count += 1;
+    entry.employees.add(row.employeeId);
+    byDept.set(dept, entry);
+  }
+  const departmentDistribution: FollowUpsDepartmentRow[] = [...byDept.entries()]
+    .map(([department, { count, employees }]) => ({
+      department,
+      count,
+      sharePct: total > 0 ? Math.round((count / total) * 1000) / 10 : 0,
+      employees: employees.size,
+    }))
+    .sort((a, b) => b.count - a.count);
+
+  // ── Monthly trend (from the canonical record date) ──
+  const byMonth = new Map<string, Map<string, number>>();
+  for (const row of rows) {
+    const monthKey = typeof row.date === 'string' && row.date.length >= 7 ? row.date.slice(0, 7) : 'غير محدد';
+    const types = byMonth.get(monthKey) ?? new Map<string, number>();
+    types.set(row.type, (types.get(row.type) ?? 0) + 1);
+    byMonth.set(monthKey, types);
+  }
+  const monthlyTrend: FollowUpsTrendRow[] = [...byMonth.entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+    .map(([monthKey, types]) => ({
+      monthKey,
+      count: [...types.values()].reduce((s, c) => s + c, 0),
+      topCategory: [...types.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null,
+    }));
+
+  // ── Resolution performance by category / department (measurable only) ──
+  const resolutionBy = (keyOf: (r: FollowUpReportRow) => string): FollowUpsResolutionByGroupRow[] => {
+    const buckets = new Map<string, number[]>();
+    for (const row of measurableRows) {
+      const key = keyOf(row) || 'غير محدد';
+      const values = buckets.get(key) ?? [];
+      values.push(resolutionDaysFractional(row.resolutionMs!));
+      buckets.set(key, values);
+    }
+    return [...buckets.entries()]
+      .map(([group, values]) => ({
+        group,
+        records: rows.filter((r) => keyOf(r) === group).length,
+        measurable: values.length,
+        avgDays: values.length > 0 ? Math.round((values.reduce((s, d) => s + d, 0) / values.length) * 10) / 10 : null,
+        medianDays: median(values),
+      }))
+      .sort((a, b) => (a.avgDays ?? -1) < (b.avgDays ?? -1) ? 1 : -1);
+  };
+  const resolutionByCategory = resolutionBy((r) => r.type);
+  const resolutionByDepartment = resolutionBy((r) => r.department || 'بدون قسم');
+
+  // ── Insights (threshold rules; each carries its own numbers) ──
+  const insights: FollowUpsInsight[] = [];
+  if (total >= 5) {
+    const topCategory = categoryPareto[0];
+    if (topCategory && topCategory.sharePct >= 40 && topCategory.count >= 3) {
+      insights.push({
+        severity: topCategory.sharePct >= 60 ? 'critical' : 'warning',
+        message: `فئة «${topCategory.type}» تمثل ${topCategory.sharePct}% من متابعات الفترة (${topCategory.count} من ${total}) — مرشّحة أولى لجهود التحسين.`,
+      });
+    }
+    const topDept = departmentDistribution[0];
+    if (topDept && topDept.sharePct >= 40 && topDept.count >= 3 && departmentDistribution.length > 1) {
+      insights.push({
+        severity: 'warning',
+        message: `قسم «${topDept.department}» يستحوذ على ${topDept.sharePct}% من السجلات (${topDept.count}) عبر ${topDept.employees} موظف — تركّز ملائم للتحقيق.`,
+      });
+    }
+    if (avgResolutionDays !== null) {
+      const slowest = resolutionByCategory.find(
+        (c) => c.measurable >= 3 && c.avgDays !== null && avgResolutionDays > 0 && c.avgDays >= avgResolutionDays * 2,
+      );
+      if (slowest) {
+        insights.push({
+          severity: 'warning',
+          message: `فئة «${slowest.group}» تُحل في متوسط ${slowest.avgDays} يوم — ضعف المتوسط العام (${avgResolutionDays} يوم) على ${slowest.measurable} حالة قابلة للقياس.`,
+        });
+      }
+    }
+    if (groups.length > 0 && total >= 10) {
+      const repeatedEmployees = groups.filter((g) => g.repeatedIssues > 0);
+      const repeatedRecords = rows.filter((r) => repeatedEmployees.some((g) => g.employeeId === r.employeeId)).length;
+      const share = Math.round((repeatedRecords / total) * 100);
+      if (share >= 60) {
+        insights.push({
+          severity: 'info',
+          message: `${share}% من السجلات تنتمي إلى ${repeatedEmployees.length} موظف لديهم أنماط متكررة داخل الفترة — التركيز على أنماط هؤلاء الموظفين يعالج معظم السجلات.`,
+        });
+      }
+    }
+    if (monthlyTrend.length >= 2) {
+      const prev = monthlyTrend[monthlyTrend.length - 1];
+      const before = monthlyTrend[monthlyTrend.length - 2];
+      if (before.count > 0 && prev.count >= Math.ceil(before.count * 1.25)) {
+        insights.push({
+          severity: 'info',
+          message: `ارتفاع في حجم التسجيل: ${prev.monthKey} (${prev.count} سجل) مقابل ${before.monthKey} (${before.count}) — زيادة ≥ 25%.`,
+        });
+      }
+    }
+    const activeShare = total > 0
+      ? Math.round((rows.filter((r) => isActiveFollowUp({ status: r.statusKey })).length / total) * 100)
+      : 0;
+    if (activeShare >= 50) {
+      insights.push({
+        severity: 'info',
+        message: `${activeShare}% من سجلات الفترة ما زالت نشطة (غير محلولة/مغلقة) — حجم المعالجة القائم.`,
+      });
+    }
+  } else if (total > 0) {
+    insights.push({
+      severity: 'info',
+      message: `عدد السجلات (${total}) أقل من الحد الذي تُشتق منه الأنماط (5) — الأقسام التحليلية أدناه تعرض الأرقام الفعلية دون استنتاجات.`,
+    });
+  }
+
+  return {
+    scopeNote: 'درجة المخاطر هنا = مخاطر المتابعات المحسوبة بالمحرك القانوني (computeRisk) من مدخلات المتابعات ضمن نطاق هذا التقرير فقط — وليست درجة المخاطر الإجمالية لمركز المخاطر.',
+    executive: {
+      totalRecords: total,
+      employees: new Set(rows.map((r) => r.employeeId)).size,
+      departments: new Set(rows.map((r) => r.department).filter((d): d is string => !!d)).size,
+      categories: byType.size,
+      measurableResolutions: measurableRows.length,
+      measurableResolutionPct: total > 0 ? Math.round((measurableRows.length / total) * 100) : 0,
+      avgResolutionDays,
+      medianResolutionDays,
+      minResolutionDays,
+      maxResolutionDays,
+    },
+    categoryPareto,
+    departmentDistribution,
+    monthlyTrend,
+    resolutionByCategory,
+    resolutionByDepartment,
+    insights,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────
+//  Orchestrators — two batched reads (+1 cached label read), no N+1.
+// ─────────────────────────────────────────────────────────────
+
+/** Flat report orchestrator. */
 export async function runFollowUpsReport(
   resolved: ResolvedReportRequest,
 ): Promise<ReportRunnerResult<FollowUpReportRow>> {
-  const [records, employees] = await Promise.all([
+  const [records, employees, typeLabels] = await Promise.all([
     getAll<FollowUp>(FOLLOW_UPS_SOURCE),
     loadEmployeeOrgRefs(),
+    getSimpleListLabels('followUpTypes').catch(() => undefined as unknown as Record<string, string>),
   ]);
-  const rows = filterFollowUpRecords(records, employees, resolved);
+  const rows = filterFollowUpRecords(records, employees, resolved, typeLabels);
+  const groups = groupFollowUpsByEmployee(rows);
   const summary = summarizeFollowUps(rows);
+  const analytics = buildFollowUpsAnalytics(rows, groups, resolved);
   const dataMode: ReportDataModeInfo = {
     dataMode: 'live',
     scopeLabel: resolved.period.label,
     source: FOLLOW_UPS_SOURCE,
   };
-  return { rows, summary, hasData: rows.length > 0, dataMode };
+  return { rows, summary, hasData: rows.length > 0, dataMode, analytics: analytics as unknown as Record<string, unknown> };
 }
 
 /** Per-employee report orchestrator — consumes the SAME flat rows. */
@@ -300,5 +733,5 @@ export async function runFollowUpsEmployeeReport(
   const groups = groupFollowUpsByEmployee(flat.rows);
   const summary = summarizeFollowUps(flat.rows);
   summary.employees = groups.length;
-  return { rows: groups, summary, hasData: groups.length > 0, dataMode: flat.dataMode };
+  return { rows: groups, summary, hasData: groups.length > 0, dataMode: flat.dataMode, analytics: flat.analytics };
 }

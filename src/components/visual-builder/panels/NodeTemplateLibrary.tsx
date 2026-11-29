@@ -6,7 +6,8 @@
  * Backed by the node template store (localStorage-persisted).
  */
 
-import React, { memo, useState, useMemo, useSyncExternalStore } from 'react';
+import React, { memo, useRef, useState, useMemo, useSyncExternalStore } from 'react';
+import { useOverlayModal } from '@/hooks/use-overlay-modal';
 import {
   Search, Star, Copy, Trash2, Plus, X, Bookmark,
 } from 'lucide-react';
@@ -45,6 +46,12 @@ export const NodeTemplateLibrary = memo(function NodeTemplateLibrary({
   const categories = useMemo(() => getCategories(), []);
   const favs = getFavorites();
 
+  // §OVERLAY-FIX — shared modality contract: scroll lock, focus
+  // trap, Escape, focus restore (Radix-equivalent behavior for
+  // this custom overlay).
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useOverlayModal({ active: open, containerRef: dialogRef, onEscape: onClose });
+
   if (!open) return null;
 
   const handleApply = (tpl: VBNodeTemplate) => {
@@ -64,7 +71,12 @@ export const NodeTemplateLibrary = memo(function NodeTemplateLibrary({
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" onClick={onClose}>
       <div
-        className="w-full max-w-2xl h-[80vh] flex flex-col bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl overflow-hidden"
+        ref={dialogRef}
+
+        role="dialog"
+        aria-modal="true"
+        tabIndex={-1}
+        className="w-full max-w-2xl h-[80vh] flex flex-col bg-slate-900 border border-slate-700/60 rounded-xl shadow-2xl overflow-hidden outline-none"
         onClick={(e) => e.stopPropagation()}
        
       >

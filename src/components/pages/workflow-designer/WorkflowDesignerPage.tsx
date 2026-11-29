@@ -22,6 +22,7 @@
  */
 
 import React, { useState, useCallback, useMemo, useRef, useEffect } from 'react';
+import { useOverlayModal } from '@/hooks/use-overlay-modal';
 import { useReactFlow, ReactFlowProvider, type Connection, type IsValidConnection } from 'reactflow';
 import { toast } from 'sonner';
 import {
@@ -278,6 +279,13 @@ function WorkflowDesignerInner() {
   const [explorerOpen, setExplorerOpen] = useState(false);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [nodeTemplatesOpen, setNodeTemplatesOpen] = useState(false);
+
+  // §OVERLAY-FIX — shared modality contract for the designer's custom
+  // overlays (scroll lock, focus trap, Escape, focus restore).
+  const explorerRef = useRef<HTMLDivElement>(null);
+  const templatesRef = useRef<HTMLDivElement>(null);
+  useOverlayModal({ active: explorerOpen, containerRef: explorerRef, onEscape: () => setExplorerOpen(false) });
+  useOverlayModal({ active: templatesOpen, containerRef: templatesRef, onEscape: () => setTemplatesOpen(false) });
   const [searchOpen, setSearchOpen] = useState(false);
   const [varPickerOpen, setVarPickerOpen] = useState(false);
   const [varPickerTarget, setVarPickerTarget] = useState<VarPickerTarget | null>(null);
@@ -1442,7 +1450,12 @@ function WorkflowDesignerInner() {
         <div className="fixed inset-0 z-40 flex" onClick={() => setExplorerOpen(false)}>
           <div className="absolute inset-0 bg-black/50" />
           <div
-            className="relative w-96 max-w-[90vw] h-full bg-slate-950 border-l border-slate-800 shadow-2xl"
+            ref={explorerRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="مستكشف مسارات العمل"
+            tabIndex={-1}
+            className="relative w-96 max-w-[90vw] h-full bg-slate-950 border-l border-slate-800 shadow-2xl outline-none"
             onClick={(e) => e.stopPropagation()}
           >
             <WorkflowExplorer
@@ -1467,7 +1480,14 @@ function WorkflowDesignerInner() {
 
       {templatesOpen && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={() => setTemplatesOpen(false)}>
-          <div className="w-full max-w-2xl h-[80vh] bg-slate-950 border border-slate-700/60 rounded-xl shadow-2xl overflow-hidden relative" onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={templatesRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="مكتبة القوالب"
+            tabIndex={-1}
+            className="w-full max-w-2xl h-[80vh] bg-slate-950 border border-slate-700/60 rounded-xl shadow-2xl overflow-hidden relative outline-none"
+            onClick={(e) => e.stopPropagation()}>
             <TemplateLibrary onClose={() => setTemplatesOpen(false)} onApply={applyTemplate} />
           </div>
         </div>

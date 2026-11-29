@@ -73,6 +73,9 @@ export function buildReportRunResponse<TRow>(
     rows: runnerResult.rows,
     summary,
     scope,
+    // §REPORT-ANALYTICS — verbatim passthrough (absent when the runner
+    // produced none).
+    ...(runnerResult.analytics ? { analytics: runnerResult.analytics } : {}),
   };
 }
 

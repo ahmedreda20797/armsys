@@ -16,7 +16,6 @@ import { useTravel, useEmployees, useCreateTravel, useUpdateTravel, useDeleteTra
 import { usePageState } from '@/hooks/use-page-state';
 import { PageHeaderBar } from '@/components/shared/PageHeaderBar';
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog';
-import { AttentionPanel, type AttentionSeverity } from '@/components/shared/AttentionPanel';
 import { ComplaintInlineForm } from '@/components/shared/inline-forms';
 import { InlineFormPanel } from '@/components/shared/InlineFormPanel';
 import { SmartActionMenu, type SmartAction } from '@/components/shared/SmartActionMenu';
@@ -71,7 +70,6 @@ import {
   Check,
   Filter,
   Bell,
-  BellRing,
   CalendarDays,
   Globe,
   Layers,
@@ -1012,61 +1010,15 @@ const UploadDialog = memo(function UploadDialog({
   );
 });
 
-// ─── UrgentAlertBanner — replaced with the system-wide AttentionPanel.
-//     Same data shape (urgent trips) now flows through the unified
-//     surface; severity buckets, compact rows and persistence are
-//     inherited for free. Phase 6: each row also carries the event
-//     type (departure vs return) so the label says "السفر اليوم"
-//     vs "العودة اليوم" — never mixed. ───
-type UrgentTripRow = {
-  id: string;
-  employeeName: string;
-  dealerName: string | null;
-  destination: string;
-  departureDate: string;
-  returnDate: string | null;
-  urgentType: 'departure' | 'return';
-};
-
-const UrgentAlertBanner = memo(function UrgentAlertBanner({
-  urgentTrips, onScrollToTrip,
-}: {
-  urgentTrips: UrgentTripRow[];
-  onScrollToTrip: (tripId: string) => void;
-}) {
-  const { locale } = useLanguage();
-  if (urgentTrips.length === 0) return null;
-  return (
-    <AttentionPanel
-      title={translateUIText('رحلات تحتاج متابعة', locale)}
-      icon={<BellRing className="size-3.5 text-red-400" />}
-      subtitle={`${formatInteger(urgentTrips.length, locale)} ${translateUIText('رحلة قريبة من السفر أو العودة', locale)}`}
-      persistKey="travelUrgentAttention"
-      groups={[
-        { key: 'departure', label: translateUIText('سفر قادم', locale), count: urgentTrips.filter((t) => t.urgentType === 'departure').length },
-        { key: 'return', label: translateUIText('عودة قادمة', locale), count: urgentTrips.filter((t) => t.urgentType === 'return').length },
-      ]}
-      items={urgentTrips.map((trip) => {
-        const dateStr = trip.urgentType === 'return' ? trip.returnDate || trip.departureDate : trip.departureDate;
-        const daysLeft = getDaysRemaining(dateStr);
-        const level = getUrgencyLevel(daysLeft);
-        const severity: AttentionSeverity =
-          level === 'critical' ? 'critical' :
-          level === 'urgent' ? 'urgent' :
-          level === 'soon' ? 'warning' : 'info';
-        return {
-          id: `${trip.id}-${trip.urgentType}`,
-          severity,
-          groupKey: trip.urgentType,
-          primary: trip.dealerName || trip.employeeName,
-          secondary: `🌍 ${trip.destination}`,
-          trailing: <span className="flex items-center gap-1.5"><span dir="ltr">{dateStr}</span><span className="font-bold">{getUrgencyLabel(daysLeft, trip.urgentType, locale)}</span></span>,
-          onClick: () => onScrollToTrip(trip.id),
-        };
-      })}
-    />
-  );
-});
+// ─── §UNIFIED-NOTIFICATIONS-CLEANUP — UrgentAlertBanner REMOVED.
+//     It was a page-level alert bar over trips that are ALL in the list
+//     below (nearest departure first), so it was duplicated
+//     presentation. Its "رحلات تحتاج متابعة" data (departure ≤ 10 days /
+//     return ≤ 14 days) was computed by /api/travel ONLY for this bar and
+//     is no longer part of that response. Each trip card still shows its
+//     own urgency (getUrgencyLevel / getUrgencyLabel are kept for that).
+//     KNOWN GAP: no other surface lists the 10-day departure / 14-day
+//     return windows — Home covers departures ≤ 72h only. ───
 
 // ─── PaginationBar ───
 const PaginationBar = memo(function PaginationBar({
@@ -1153,7 +1105,6 @@ export default function TravelPage() {
   const canComplaint = canDoAction('complaints', 'create');
   const { locale } = useLanguage();
   const highlightId = useAppStore((s) => s.highlightId);
-  const setHighlightId = useAppStore((s) => s.setHighlightId);
 
   // ── Local UI state ──
   // Phase 6.3 (§8): filter context persists per user; an explicit
@@ -1277,7 +1228,6 @@ export default function TravelPage() {
   const pagination = data?.pagination || { page: 1, pageSize: 50, total: 0, totalPages: 1 };
   const tabCounts = data?.counts || { all: 0, upcoming: 0, in_progress: 0, returned: 0, canceled: 0 };
   const availableMonths = data?.availableMonths || [];
-  const urgentTrips = data?.urgentTrips || [];
 
   // ── Mutations ──
   const createTravel = useCreateTravel();
@@ -1422,23 +1372,6 @@ export default function TravelPage() {
       document.getElementById('travel-inline-complaint')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
   }, []);
-
-  const scrollToTrip = useCallback((tripId: string) => {
-    setActiveTab('all');
-    setFilterEmployee('all');
-    setFilterMonth('all');
-    setFilterDateBasis('departureDate');
-    setStatusFilter('all');
-    setSearchQuery('');
-    setPage(1);
-    requestAnimationFrame(() => {
-      setTimeout(() => {
-        setHighlightId(tripId);
-        const el = document.getElementById(`trip-card-${tripId}`);
-        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }, 300);
-    });
-  }, [setHighlightId]);
 
   const clearFilters = useCallback(() => {
     // §9: clear = RESET TO PAGE DEFAULT + remove the persisted state.
@@ -1815,14 +1748,13 @@ export default function TravelPage() {
         ) : undefined}
       />
 
-      {/* ━━━ URGENT ALERTS BANNER ━━━ */}
-      {urgentTrips.length > 0 && (
-        <UrgentAlertBanner urgentTrips={urgentTrips} onScrollToTrip={scrollToTrip} />
-      )}
+      {/* ━━━ §UNIFIED-NOTIFICATIONS-CLEANUP — the URGENT ALERTS BANNER
+          that rendered here was REMOVED (see the note above PaginationBar).
+          Spacing is owned by the parent `space-y-5`; no placeholder. ━━━ */}
 
       {/* ━━━ §7 INLINE COMPLAINT FORM (global interaction contract) —
-          opens below the alerts when the user reports a problem from a
-          deal card; keeps the user inside the Travel workflow. ━━━ */}
+          opens below the page header when the user reports a problem
+          from a deal card; keeps the user inside the Travel workflow. ━━━ */}
       <AnimatePresence>
         {complaintDeal && (
           <InlineFormPanel

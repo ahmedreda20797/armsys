@@ -10,9 +10,14 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { AttentionPanel, type AttentionSeverity } from '@/components/shared/AttentionPanel';
 import { CAPAInlineForm } from '@/components/shared/inline-forms';
+import { SmartActionMenu, type SmartAction } from '@/components/shared/SmartActionMenu';
 import { useEmployees, useRiskCenterMonth, useDashboardUsers } from '@/hooks/use-queries';
+import {
+  buildRiskEmployeeShortcuts,
+  runRiskEmployeeShortcut,
+  type RiskShortcutAccess,
+} from '@/lib/risk-center/employee-shortcuts';
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
@@ -137,11 +142,6 @@ const RISK_FACTOR_LABELS: Record<string, string> = {
   reopenedCapa: 'كابا معاد فتحها',
 };
 
-/** Total risk signals across all factors for one employee. */
-function riskCountOf(emp: EmployeeRisk): number {
-  return Object.values(emp.breakdown ?? {}).reduce((sum, b) => sum + (b?.count ?? 0), 0);
-}
-
 /** The two heaviest factors (by points) as a short Arabic reason. */
 function topReasonOf(emp: EmployeeRisk): string {
   const entries = Object.entries(emp.breakdown ?? {})
@@ -174,8 +174,22 @@ function getTrendLabel(trend: string, locale?: Locale) {
 // ═══════════════════════════════════════════════════
 
 export default function RiskCenterPage() {
-  const { canView } = usePermissions('riskCenter');
+  const { canView, canViewPage } = usePermissions('riskCenter');
   const { locale } = useLanguage();
+
+  // ═══ §UNIFIED-NOTIFICATIONS-FINAL (Improvement 1) — the Employee 360 /
+  // Performance Hub shortcuts the removed attention bar used to carry,
+  // restored as ROW actions. Each destination is gated by its OWN page
+  // permission (today both resolve to the shared 'employee360' key —
+  // resolved through the canonical permission-key lookup, so a future
+  // split keeps working); a destination the viewer cannot open is never
+  // exposed as an action.
+  const shortcutAccess: RiskShortcutAccess = {
+    employee360: canViewPage('employee360'),
+    performanceHub: canViewPage('employeePerformanceHub'),
+  };
+  // Stable per-render list; the employee id is bound at the row below.
+  const shortcutActions = buildRiskEmployeeShortcuts(shortcutAccess);
 
   // ═══ DEEP-LINK CONTEXT (§NOTIFICATIONS-DEEPLINK) — a risk
   //  notification ("تنبيه مخاطر — N حالات للموظف") lands here with
@@ -399,18 +413,6 @@ export default function RiskCenterPage() {
     }
   }
 
-  // ── Top risky employees (need action) — DATA INTEGRITY: the alert
-  // panel uses the SERVER's own risk level (RISK_LEVEL_BANDS.high = 26),
-  // so its count always matches the "يحتاج تدخل فوري" summary stat and
-  // the underlying records. The old hardcoded `>= 21` filter diverged
-  // from the API and could show a different number. ──
-  const topRisky = useMemo(
-    () => employees
-      .filter(e => e.riskLevel === 'high' || e.riskLevel === 'critical')
-      .sort((a, b) => b.riskScore - a.riskScore),
-    [employees],
-  );
-
   // ── Department table ──
   const deptTable = useMemo(() => {
     return Object.entries(deptAnalysis)
@@ -520,56 +522,20 @@ export default function RiskCenterPage() {
         </div>
       </motion.div>
 
-      {/* §6/§8 Risk Summary Panel — flows through the unified AttentionPanel.
-              Every at-risk employee gets a compact row; +3 overflow is gone
-              because the panel's collapse hides the body but never the count. */}
-      <AnimatePresence>
-        {topRisky.length > 0 && (
-          <motion.div initial={{ opacity: 0, y: -5 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
-            <AttentionPanel
-              title={translateUIText('موظفون يحتاجون تدخل', locale)}
-              icon={<Zap className="size-3.5 text-red-400" />}
-              subtitle={`${formatInteger(topRisky.length, locale)} ${translateUIText('موظف فوق عتبة المخاطر العالية', locale)}`}
-              persistKey="riskAttention"
-              items={topRisky.map((emp) => {
-                const rl = getRiskLevelConfig(emp.riskLevel, locale);
-                const severity: AttentionSeverity =
-                  emp.riskLevel === 'critical' ? 'critical' :
-                  emp.riskLevel === 'high' ? 'urgent' :
-                  emp.riskLevel === 'medium' ? 'warning' : 'info';
-                return {
-                  id: emp.employeeId,
-                  severity,
-                  primary: emp.employeeName,
-                  secondary: `${emp.department} · ${rl.label}`,
-                  trailing: (
-                    <span className="flex items-center gap-1.5">
-                      {getTrendIcon(emp.trend)}
-                      <span className="font-bold tabular-nums">{formatInteger(riskCountOf(emp), locale)} <T>مخاطر</T></span>
-                    </span>
-                  ),
-                  onClick: () => setSelectedEmployee(emp),
-                  overflowItems: [
-                    { key: 'view', label: translateUIText('عرض التفاصيل', locale), icon: <Eye className="size-3.5" />, onSelect: () => setSelectedEmployee(emp) },
-                    { key: 'employee360', label: translateUIText('فتح ملف الموظف', locale), icon: <UserCheck className="size-3.5" />, separatorBefore: true, onSelect: () => useAppStore.getState().openEmployee360(emp.employeeId) },
-                    // §EMPLOYEE-PERFORMANCE-HUB — the analytical workspace for this employee.
-                    { key: 'performanceHub', label: translateUIText('مركز أداء الموظف', locale), icon: <Target className="size-3.5" />, onSelect: () => useAppStore.getState().navigateTo('employeePerformanceHub', undefined, { employeeId: emp.employeeId }) },
-                  ],
-                };
-              })}
-              emptyState={{
-                icon: <ShieldCheck className="size-7 text-emerald-500/50 mb-2" />,
-                title: translateUIText('لا يوجد موظفون فوق عتبة المخاطر العالية', locale),
-                description: translateUIText('كل الموظفين تحت عتبة التنبيه.', locale),
-              }}
-            />
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* §6 dialog REMOVED — the unified AttentionPanel replaces the
-          standalone "عرض الكل" dialog (expand the panel to see every
-          at-risk employee; rows are already paginated by maxRows). */}
+      {/* ═══ §UNIFIED-NOTIFICATIONS-CLEANUP — the page-level "موظفون
+          يحتاجون تدخل" alert bar was REMOVED here. It re-listed the
+          SAME rows as the employee table below (same `employees` data,
+          same details dialog), so it was pure duplicated presentation.
+          What the page keeps: the "يحتاج تدخل فوري" stat above (the
+          count) and the مستوى المخاطر filter (مرتفع / حرج), which lists
+          exactly those employees in the table; a row click opens the
+          same details dialog the bar's rows opened.
+          §UNIFIED-NOTIFICATIONS-FINAL (Improvement 1): the Employee 360
+          and Performance Hub shortcuts that ONLY the bar's ⋮ menu used
+          to carry are restored as per-row actions in the table's last
+          cell (see `shortcutAccess` above) — row actions, not a bar.
+          Layout spacing is owned by the parent `space-y-5` — no
+          placeholder or empty wrapper was left behind. ═══ */}
 
       {/* ═══ Filters ═══ */}
       <Card className="border-slate-700/40 bg-slate-800/30">
@@ -772,9 +738,32 @@ export default function RiskCenterPage() {
                             </div>
                           </td>
                           <td className="px-3 py-2.5 whitespace-nowrap text-center">
-                            <button className="p-1.5 rounded-md text-slate-500 hover:text-cyan-400 hover:bg-cyan-500/10 transition-colors">
-                              <Eye className="size-3.5" />
-                            </button>
+                            <div className="flex items-center justify-center gap-0.5">
+                              <button className="p-1.5 rounded-md text-slate-500 hover:text-cyan-400 hover:bg-cyan-500/10 transition-colors">
+                                <Eye className="size-3.5" />
+                              </button>
+                              {/* §UNIFIED-NOTIFICATIONS-FINAL (Improvement 1) — Employee 360 /
+                                  Performance Hub ROW shortcuts. SmartActionMenu stops click
+                                  propagation on its root, its trigger and every item (its
+                                  default), so opening the fan or picking an action NEVER fires
+                                  the row's details click. Renders nothing when both
+                                  destinations are permission-hidden. */}
+                              <SmartActionMenu
+                                size="sm"
+                                label={translateUIText('إجراءات الموظف', locale)}
+                                actions={shortcutActions.map(
+                                  (a): SmartAction => ({
+                                    key: a.key,
+                                    label: translateUIText(a.label, locale),
+                                    hidden: a.hidden,
+                                    icon: a.key === 'employee360'
+                                      ? <UserCheck className="size-3.5" />
+                                      : <Target className="size-3.5" />,
+                                    onSelect: () => runRiskEmployeeShortcut(a.key, emp.employeeId, useAppStore.getState()),
+                                  }),
+                                )}
+                              />
+                            </div>
                           </td>
                         </motion.tr>
                       );
