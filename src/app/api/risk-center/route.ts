@@ -4,6 +4,7 @@ import { dedupeEmployeesByIdentity, employeeIdentityKey } from '@/lib/risk/emplo
 import { requireAuth, verifyPermission } from '@/lib/verify-permission';
 import { filterEmployeesInScope, authScopeViewer, filterRowsByEmployeeScope, resolveEmployeeScopeFromDb } from '@/lib/scope/server';
 import { loadOrgIndex, resolveEmployeeOrgLabelsMap } from '@/lib/reports/employee-org';
+import { attachEmployeeCompanyId } from '@/lib/organization';
 import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
 // Canonical metric layer — the ONLY risk/overdue definitions in the system.
 import {
@@ -95,12 +96,19 @@ export async function GET(request: NextRequest) {
       riskOrgIndex,
       (batch.get('employees') || []) as Array<{ id: string }>,
     );
-    const scopedEmployees = filterEmployeesInScope(batch.get('employees') || [], scopeCtx);
     // §IDENTITY — ONE risk profile per human. Duplicate employee
     // records (same code or same name) merge here: factor maps below
     // aggregate under the IDENTITY key, and exactly one row is emitted
     // per identity (the primary record). This is the root-cause fix
     // for duplicated employees in the Risk Center — not a UI merge.
+    // §CODE-UNIQUE-PER-COMPANY: the identity is scoped to the
+    // employee's company bucket first — codes repeat across companies
+    // by design, so "4" of company A and "4" of company B stay two
+    // humans and never collapse into one merged profile.
+    const scopedEmployees = attachEmployeeCompanyId(
+      riskOrgIndex,
+      filterEmployeesInScope(batch.get('employees') || [], scopeCtx),
+    );
     const identityIndex = dedupeEmployeesByIdentity(scopedEmployees);
     const employees = identityIndex.primaries;
     const idKey = (recordId: string | null | undefined) =>

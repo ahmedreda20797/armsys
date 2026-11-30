@@ -27,17 +27,32 @@ export interface IdentityEmployee {
   name: string;
   createdAt?: string | null;
   status?: string | null;
+  /**
+   * §CODE-UNIQUE-PER-COMPANY — the employee's company bucket (see
+   * lib/organization/company-scope). A code is unique inside ONE
+   * company only: "4" in company A and "4" in company B are two
+   * humans, never one merged risk profile. When provided — even null,
+   * the unassigned bucket — it scopes the identity key. When absent,
+   * the legacy GLOBAL key is kept byte-for-byte (existing callers and
+   * tests that know nothing of companies are unaffected).
+   */
+  companyId?: string | null;
 }
 
 /**
  * Canonical identity key for one employee record. Code-based keys
  * win (a code is the operational identity); the Arabic-normalized
- * name is the fallback for legacy records without a code.
+ * name is the fallback for legacy records without a code. With a
+ * known company bucket both forms are scoped to it, so an identity
+ * is "one human inside one company".
  */
-export function employeeIdentityKey(emp: Pick<IdentityEmployee, 'code' | 'name'>): string {
+export function employeeIdentityKey(
+  emp: Pick<IdentityEmployee, 'code' | 'name'> & { companyId?: string | null },
+): string {
+  const scope = emp.companyId === undefined ? '' : `${emp.companyId ?? ''}:`;
   const code = typeof emp.code === 'string' ? emp.code.trim() : '';
-  if (code.length > 0) return `code:${code.toLowerCase()}`;
-  return `name:${normalizeForSearch(emp.name)}`;
+  if (code.length > 0) return `code:${scope}${code.toLowerCase()}`;
+  return `name:${scope}${normalizeForSearch(emp.name)}`;
 }
 
 /** Which duplicate record represents the identity: active first, then the OLDEST record (createdAt asc), then id. */

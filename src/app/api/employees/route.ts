@@ -12,7 +12,14 @@ import {
   buildMembershipEvent,
   validateOrgAssignmentTarget,
   resolveDepartmentDisplayName,
+  buildOrgIndex,
+  createCompanyIdResolver,
+  resolveEmployeeCompanyNode,
+  findCompanyScopedCodeDuplicate,
+  collectCompanyScopedCodes,
+  nextSequentialCode,
   type OrgNode,
+  type EmployeeCompanyInput,
 } from '@/lib/organization';
 import { loadOrgIndex, resolveEmployeeOrgLabels } from '@/lib/reports/employee-org';
 
@@ -97,10 +104,23 @@ export async function GET(request: NextRequest) {
     // employees without an orgNodeId. Property name unchanged — the
     // contract keeps its shape, the value changes source (§23). One
     // batched orgNodes read; pure per-row resolution (no N+1).
+    //
+    // §EMPLOYEE-COMPANY — the response also carries the canonical
+    // COMPANY identity (companyId/company, nearest company-level
+    // ancestor) and the rolled-up team label, so the employees page
+    // can build its per-company, per-department directory from the
+    // same authority the server enforces — never from client guesses.
     const orgIndex = await loadOrgIndex();
     const enrichWithOrgLabels = (e: Record<string, any>) => {
       const labels = resolveEmployeeOrgLabels(orgIndex, e as never);
-      return { ...e, department: labels.department };
+      const companyNode = resolveEmployeeCompanyNode(orgIndex, e as never);
+      return {
+        ...e,
+        department: labels.department,
+        team: labels.team,
+        companyId: companyNode?.id ?? null,
+        company: companyNode?.name ?? null,
+      };
     };
 
     // Field-level access (Part J): sensitive employee fields (mobile)
@@ -174,11 +194,11 @@ export async function POST(request: NextRequest) {
     // not widen who can create or where the record can land.
     let assignmentNodeId: string | null = null;
     let assignmentDepartment: string | null = null;
+    const orgNodes = await getAll<OrgNode>(ORG_NODES_TABLE);
     if (orgNodeId !== undefined && orgNodeId !== null && orgNodeId !== '') {
       if (typeof orgNodeId !== 'string') {
         return NextResponse.json({ error: 'معرّف العقدة التنظيمية غير صالح' }, { status: 400 });
       }
-      const orgNodes = await getAll<OrgNode>(ORG_NODES_TABLE);
       const assignment = validateOrgAssignmentTarget(orgNodes, orgNodeId);
       if (!assignment.ok) {
         return NextResponse.json({ error: assignment.reason }, { status: 400 });
@@ -187,53 +207,43 @@ export async function POST(request: NextRequest) {
       assignmentDepartment = resolveDepartmentDisplayName(orgNodes, assignment.node.id);
     }
 
-    // §IDENTITY — reject a duplicate employee CODE up front. The Risk
-    // Center and every factor aggregation merge duplicates by identity
-    // (code first), so a new record with an existing code would
-    // silently create a second profile for the same human.
+    // ── COMPANY BUCKET (§CODE-UNIQUE-PER-COMPANY) ── the company the
+    // new employee will belong to, resolved from the canonical tree —
+    // unassigned creation lands in the null "بدون شركة" bucket.
+    const orgIndex = buildOrgIndex(orgNodes);
+    const companyIdOf = createCompanyIdResolver(orgIndex);
+    const targetCompanyId = companyIdOf({ orgNodeId: assignmentNodeId });
+    const allEmployees = await getAll<EmployeeCompanyInput>('employees');
+
+    // §IDENTITY — reject a duplicate employee CODE WITHIN THE SAME
+    // COMPANY. Codes are per-company sequences: "4" may exist in
+    // company A and company B, but never twice in one company (or
+    // twice in the unassigned bucket). Risk Center identity merging
+    // and every factor aggregation rely on this; a same-company
+    // duplicate would silently create a second profile for the same
+    // human. The GLOBAL check of the pre-org era is gone — it made
+    // per-company codes impossible.
     const requestedCode = typeof code === 'string' ? code.trim() : '';
     if (requestedCode) {
-      const allForCode = await getAll('employees');
-      const codeTaken = (allForCode as Array<{ code?: string | null }>).some(
-        (e) => typeof e.code === 'string' && e.code.trim().toLowerCase() === requestedCode.toLowerCase(),
+      const duplicate = findCompanyScopedCodeDuplicate(
+        allEmployees,
+        requestedCode,
+        companyIdOf,
+        targetCompanyId,
       );
-      if (codeTaken) {
+      if (duplicate) {
         return NextResponse.json(
-          { error: `الرقم الوظيفي مستخدم بالفعل لموظف آخر (${requestedCode})` },
+          { error: `الرقم الوظيفي مستخدم بالفعل داخل نفس الشركة (${requestedCode}) — الموظف: ${duplicate.name ?? ''}` },
           { status: 409 },
         );
       }
     }
 
-    // Auto-generate sequential code if not provided
-    let finalCode = code || null;
-    if (!finalCode) {
-      const allEmployees = await getAll('employees');
-      // Find the last code to detect pattern (prefix + zero-padding)
-      let maxCode = 0;
-      let lastCodeStr = '';
-      for (const emp of allEmployees as any[]) {
-        const raw = String(emp.code || '').trim();
-        const num = parseInt(raw.replace(/\D/g, ''));
-        if (!isNaN(num) && num > maxCode) {
-          maxCode = num;
-          lastCodeStr = raw;
-        }
-      }
-      if (lastCodeStr) {
-        // Extract prefix and zero-padding from last code
-        const match = lastCodeStr.match(/^(.*?)(\d+)$/);
-        if (match) {
-          const prefix = match[1]; // e.g. "EMP-"
-          const digits = match[2].length; // e.g. 3
-          finalCode = prefix + String(maxCode + 1).padStart(digits, '0');
-        } else {
-          finalCode = String(maxCode + 1);
-        }
-      } else {
-        finalCode = '1';
-      }
-    }
+    // Auto-generate a sequential code if not provided — scoped to the
+    // company bucket (each company's sequence starts at 1), keeping
+    // the legacy prefix + zero-padding convention.
+    const finalCode = requestedCode
+      || nextSequentialCode(collectCompanyScopedCodes(allEmployees, companyIdOf, targetCompanyId));
 
     const employee = await createRecord('employees', {
       code: finalCode,

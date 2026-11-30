@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo, memo, Fragment } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { usePermissions } from '@/hooks/usePermissions';
 import { usePageState } from '@/hooks/use-page-state';
@@ -48,8 +48,17 @@ import {
   X,
   Loader2,
   ArrowRightLeft,
+  Building2,
+  Layers,
+  ChevronDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  AlertTriangle,
 } from 'lucide-react';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { useQueryClient } from '@tanstack/react-query';
+import { invalidateDomains } from '@/lib/cache/invalidation';
 import OrgAssignmentPicker from '@/components/shared/OrgAssignmentPicker';
 import {
   projectAssignmentForPicker,
@@ -69,7 +78,10 @@ import {
   EMPLOYEE_STATUSES,
   EMPLOYEE_STATUS_LABELS_AR,
   normalizeEmployeeStatus,
+  buildOrgIndex,
+  resolveEmployeeCompanyNodeId,
   type EmployeeStatus,
+  type OrgNode,
 } from '@/lib/organization';
 import type { Employee } from '@/types';
 import { logCreate, logUpdate, logDelete } from '@/lib/activity-logger';
@@ -203,6 +215,406 @@ const EmployeeRowActions = memo(function EmployeeRowActions({
   );
 });
 
+// ═══════════════════════════════════════════════════════════════
+//  §EMPLOYEES-DIRECTORY — per-company, per-department read model
+//
+//  The directory renders ONE SEPARATE TABLE GROUP PER COMPANY (each
+//  company's workforce is its own card/table, never mixed with
+//  another company's) and, inside it, department/team bands so each
+//  department's employees stay together. The grouping is DISPLAY
+//  only: it consumes the canonical companyId/company/department
+//  enrichment resolved SERVER-SIDE from the Organization Tree (GET
+//  /api/employees) and never mutates data.
+//
+//  Bucket conventions (mirror the server's §CODE-UNIQUE-PER-COMPANY):
+//    • companyId null → the "بدون شركة" card (legacy/unassigned).
+//    • department null → a "بدون قسم" band; an assignment made
+//      DIRECTLY on the company node (department resolves to the
+//      company's own name) → a distinct "إسناد مباشر" band.
+// ═══════════════════════════════════════════════════════════════
+
+interface DepartmentEmployeeGroup {
+  key: string;
+  label: string;
+  employees: Employee[];
+}
+
+interface CompanyEmployeeGroup {
+  key: string;
+  companyId: string | null;
+  companyName: string;
+  departments: DepartmentEmployeeGroup[];
+  total: number;
+}
+
+const UNASSIGNED_COMPANY_KEY = '__unassigned__';
+const DIRECT_ASSIGNMENT_LABEL = 'إسناد مباشر';
+const NO_DEPARTMENT_LABEL = 'بدون قسم';
+const NO_TEAM_LABEL = 'بدون فريق';
+const NO_TEAM_KEY = '__no_team__';
+
+type EnrichedEmployee = Employee & {
+  companyId?: string | null;
+  company?: string | null;
+};
+
+/** Pure grouping: employees → company buckets → department bands. */
+function buildCompanyGroups(employees: Employee[]): CompanyEmployeeGroup[] {
+  const companyMap = new Map<string, {
+    companyId: string | null;
+    companyName: string;
+    employees: Employee[];
+  }>();
+  for (const emp of employees) {
+    const e = emp as EnrichedEmployee;
+    const companyId = e.companyId ?? null;
+    const companyName = e.company?.trim() || 'بدون شركة';
+    const bucketKey = companyId ?? UNASSIGNED_COMPANY_KEY;
+    const bucket = companyMap.get(bucketKey)
+      ?? { companyId, companyName, employees: [] };
+    bucket.employees.push(emp);
+    companyMap.set(bucketKey, bucket);
+  }
+
+  const groups: CompanyEmployeeGroup[] = [];
+  for (const bucket of companyMap.values()) {
+    const deptMap = new Map<string, DepartmentEmployeeGroup>();
+    for (const emp of bucket.employees) {
+      const rawLabel = (emp.department ?? '').trim();
+      const label = !rawLabel
+        ? NO_DEPARTMENT_LABEL
+        : rawLabel === bucket.companyName
+          ? DIRECT_ASSIGNMENT_LABEL
+          : rawLabel;
+      const dept = deptMap.get(label) ?? { key: label, label, employees: [] };
+      dept.employees.push(emp);
+      deptMap.set(label, dept);
+    }
+    const departments = [...deptMap.values()].sort((a, b) => {
+      const aMisc = a.label === NO_DEPARTMENT_LABEL || a.label === DIRECT_ASSIGNMENT_LABEL;
+      const bMisc = b.label === NO_DEPARTMENT_LABEL || b.label === DIRECT_ASSIGNMENT_LABEL;
+      if (aMisc !== bMisc) return aMisc ? 1 : -1;
+      return a.label.localeCompare(b.label, 'ar');
+    });
+    groups.push({
+      key: bucket.companyId ?? UNASSIGNED_COMPANY_KEY,
+      companyId: bucket.companyId,
+      companyName: bucket.companyName,
+      departments,
+      total: bucket.employees.length,
+    });
+  }
+
+  // Named companies first (alphabetical), the unassigned bucket last.
+  return groups.sort((a, b) => {
+    if (!a.companyId && b.companyId) return 1;
+    if (a.companyId && !b.companyId) return -1;
+    return a.companyName.localeCompare(b.companyName, 'ar');
+  });
+}
+
+interface TeamEmployeeGroup {
+  key: string;
+  /** The team label; null → the "بدون فريق" band (teamless employees). */
+  label: string | null;
+  employees: Employee[];
+}
+
+/**
+ * Pure grouping: one department's employees → team bands so each
+ * team stays together inside its department's table. Teamless
+ * employees fall into a single "بدون فريق" band, kept LAST.
+ */
+function groupDepartmentByTeam(employees: Employee[]): TeamEmployeeGroup[] {
+  const map = new Map<string, TeamEmployeeGroup>();
+  for (const emp of employees) {
+    const team = ((emp as Employee & { team?: string | null }).team ?? '').trim() || null;
+    const key = team ?? NO_TEAM_KEY;
+    const group = map.get(key) ?? { key, label: team, employees: [] };
+    group.employees.push(emp);
+    map.set(key, group);
+  }
+  return [...map.values()].sort((a, b) => {
+    if (!a.label && b.label) return 1;
+    if (a.label && !b.label) return -1;
+    if (!a.label && !b.label) return 0;
+    return (a.label as string).localeCompare(b.label as string, 'ar');
+  });
+}
+
+// ── Shared per-row context threaded into the section components ──
+interface EmployeeDirectoryShared {
+  highlightId: string | null;
+  highlightRowRef: React.RefObject<HTMLTableRowElement | null>;
+  swipeId: string | null;
+  canOpenEmployee360: boolean;
+  canUpdate: boolean;
+  canDelete: boolean;
+  canSeeMobile: boolean;
+  onOpen360: (id: string) => void;
+  onEdit: (emp: Employee) => void;
+  onDelete: (id: string) => void;
+  onArchive: (emp: Employee, archive: boolean) => void;
+  onSwipeStart: (e: React.TouchEvent, id: string) => void;
+  onSwipeMove: (e: React.TouchEvent, id: string) => void;
+  onSwipeEnd: () => void;
+}
+
+// ── The ONE row renderer, reused by every company's tables ──
+function EmployeeRows({ employees, shared }: {
+  employees: Employee[];
+  shared: EmployeeDirectoryShared;
+}) {
+  return (
+    <>
+      {employees.map((emp: any) => {
+        const isHighlighted = emp.id === shared.highlightId;
+        const st = normalizeEmployeeStatus(emp.status);
+        return (
+          <TableRow
+            key={emp.id}
+            ref={isHighlighted ? shared.highlightRowRef : undefined}
+            className={`border-slate-700/50 hover:bg-slate-700/30 relative transition-all duration-500 ${
+              isHighlighted ? 'ring-2 ring-blue-500 bg-blue-500/5' : ''
+            }`}
+            onTouchStart={(e) => shared.onSwipeStart(e, emp.id)}
+            onTouchMove={(e) => shared.onSwipeMove(e, emp.id)}
+            onTouchEnd={shared.onSwipeEnd}
+          >
+            <TableCell className="font-mono text-sm" dir="ltr">
+              <EmployeeLink employeeId={emp.id} code={emp.code || '—'} compact hideAvatar textClassName="text-blue-400" />
+            </TableCell>
+            <TableCell>
+              <div className="flex items-center gap-2 flex-wrap">
+                <EmployeeLink employeeId={emp.id} name={emp.name} department={emp.department} />
+                <span
+                  className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] leading-none ${STATUS_BADGE_CLASS[st]}`}
+                >
+                  {EMPLOYEE_STATUS_LABELS_AR[st]}
+                </span>
+              </div>
+            </TableCell>
+            <TableCell className="text-slate-300 hidden md:table-cell">{emp.position || '—'}</TableCell>
+            <TableCell className="text-slate-300 hidden lg:table-cell">{emp.residence || '—'}</TableCell>
+            <TableCell className="text-slate-300 hidden xl:table-cell" dir="ltr">
+              {emp.shiftStart && emp.shiftEnd ? `${emp.shiftStart} - ${emp.shiftEnd}` : '—'}
+            </TableCell>
+            <TableCell className="text-slate-300 hidden xl:table-cell" dir="ltr">
+              {shared.canSeeMobile ? emp.mobile || '—' : '—'}
+            </TableCell>
+            <TableCell>
+              <EmployeeRowActions
+                emp={emp}
+                canOpenEmployee360={shared.canOpenEmployee360}
+                canUpdate={shared.canUpdate}
+                canDelete={shared.canDelete}
+                onOpen360={shared.onOpen360}
+                onEdit={shared.onEdit}
+                onDelete={shared.onDelete}
+                onArchive={shared.onArchive}
+              />
+            </TableCell>
+            {/* Swipe delete indicator (mobile) */}
+            <AnimatePresence>
+              {shared.swipeId === emp.id && (
+                <motion.div
+                  initial={{ width: 0 }}
+                  animate={{ width: 80 }}
+                  exit={{ width: 0 }}
+                  className="absolute left-0 top-0 h-full bg-red-500 flex items-center justify-center sm:hidden"
+                  style={{ position: 'absolute' }}
+                >
+                  <Trash2 className="size-5 text-white" />
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </TableRow>
+        );
+      })}
+    </>
+  );
+}
+
+const collapseMotion = {
+  initial: { height: 0, opacity: 0 },
+  animate: { height: 'auto', opacity: 1 },
+  exit: { height: 0, opacity: 0 },
+  transition: { duration: 0.18, ease: 'easeOut' as const },
+};
+
+// ── One department (or team) band: collapsible, own table ──
+function DepartmentSection({ dep, shared, expanded, onToggle }: {
+  dep: DepartmentEmployeeGroup;
+  shared: EmployeeDirectoryShared;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
+  const { locale } = useLanguage();
+  // §TEAMS-ROLLUP — the band shows which teams live inside it (the
+  // department label already rolls subteams up). App-owned placeholder
+  // labels ("بدون قسم" / "إسناد مباشر") translate; real department
+  // names are business data and render as-is (§I18N-BOUNDARY).
+  const bandLabel = dep.label === NO_DEPARTMENT_LABEL || dep.label === DIRECT_ASSIGNMENT_LABEL
+    ? translateUIText(dep.label, locale)
+    : dep.label;
+  const teams = useMemo(() => {
+    const seen = new Set<string>();
+    for (const emp of dep.employees as Array<Employee & { team?: string | null }>) {
+      const team = emp.team?.trim();
+      if (team && team !== dep.label) seen.add(team);
+    }
+    return [...seen].sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [dep.employees, dep.label]);
+  // §TEAM-BANDS — inside the table, each team renders its own band so
+  // its employees stay together; teamless employees share one "بدون
+  // فريق" band at the end. When NO team exists at all the table stays
+  // flat (no bands) — small departments keep their compact look.
+  const teamGroups = useMemo(() => groupDepartmentByTeam(dep.employees), [dep.employees]);
+  const showTeamBands = teamGroups.some((g) => g.label !== null);
+
+  return (
+    <div>
+      <button
+        type="button"
+        onClick={onToggle}
+        className="w-full flex items-center gap-2 px-4 sm:px-7 py-2.5 bg-slate-900/40 hover:bg-slate-800/70 transition-colors border-b border-slate-700/30 text-start"
+        aria-expanded={expanded}
+      >
+        <Layers className="size-3.5 shrink-0 text-cyan-400/80" />
+        <span className="text-[13px] font-semibold text-slate-200 truncate">{bandLabel}</span>
+        {teams.length > 0 && (
+          <span className="text-[10px] text-slate-500 truncate hidden md:inline">
+            ({teams.join(' · ')})
+          </span>
+        )}
+        <span className="text-[10px] font-medium text-slate-400 rounded-full bg-slate-800/90 border border-slate-700/50 px-2 py-0.5 tabular-nums shrink-0">
+          {dep.employees.length}
+        </span>
+        <ChevronDown className={cn('ms-auto size-3.5 text-slate-500 transition-transform duration-200 shrink-0', expanded && 'rotate-180')} />
+      </button>
+      <AnimatePresence initial={false}>
+        {expanded && (
+          <motion.div {...collapseMotion} className="overflow-hidden">
+            <Table>
+              <TableHeader>
+                <TableRow className="border-slate-700/50 hover:bg-transparent bg-slate-900/20">
+                  <TableHead className="text-slate-400 text-xs font-medium"><T>الكود</T></TableHead>
+                  <TableHead className="text-slate-400 text-xs font-medium"><T>الاسم</T></TableHead>
+                  <TableHead className="text-slate-400 text-xs font-medium hidden md:table-cell"><T>الوظيفة</T></TableHead>
+                  <TableHead className="text-slate-400 text-xs font-medium hidden lg:table-cell"><T>الإقامة</T></TableHead>
+                  <TableHead className="text-slate-400 text-xs font-medium hidden xl:table-cell"><T>الدوام</T></TableHead>
+                  <TableHead className="text-slate-400 text-xs font-medium hidden xl:table-cell"><T>الموبايل</T></TableHead>
+                  <TableHead className="text-slate-400 text-xs font-medium"><T>إجراءات</T></TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {showTeamBands
+                  ? teamGroups.map((tg) => (
+                    <Fragment key={tg.key}>
+                      {/* Team band: full-width sub-header inside the table */}
+                      <TableRow className="bg-slate-900/40 hover:bg-slate-900/40 border-slate-700/30">
+                        <TableCell colSpan={7} className="px-4 sm:px-7 py-1.5">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <Users className="size-3 shrink-0 text-teal-400/70" />
+                            <span className="text-[11px] font-semibold text-slate-300 truncate">
+                              {tg.label !== null ? tg.label : translateUIText(NO_TEAM_LABEL, locale)}
+                            </span>
+                            <span className="text-[10px] text-slate-500 tabular-nums shrink-0">
+                              {tg.employees.length}
+                            </span>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                      <EmployeeRows employees={tg.employees} shared={shared} />
+                    </Fragment>
+                  ))
+                  : <EmployeeRows employees={dep.employees} shared={shared} />}
+              </TableBody>
+            </Table>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+// ── One company card: header + its departments, fully collapsible ──
+function CompanySection({ group, shared, expanded, onToggle, isDeptExpanded, onToggleDept }: {
+  group: CompanyEmployeeGroup;
+  shared: EmployeeDirectoryShared;
+  expanded: boolean;
+  onToggle: () => void;
+  isDeptExpanded: (deptKey: string) => boolean;
+  onToggleDept: (deptKey: string) => void;
+}) {
+  const activeCount = group.departments.reduce(
+    (n, d) => n + d.employees.filter((e) => normalizeEmployeeStatus(e.status) === 'active').length,
+    0,
+  );
+  const isUnassigned = !group.companyId;
+  const { locale } = useLanguage();
+  // "بدون شركة" is an app-owned placeholder — translated; real company
+  // names are business data and render as-is (§I18N-BOUNDARY).
+  const displayName = isUnassigned
+    ? translateUIText(group.companyName, locale)
+    : group.companyName;
+  return (
+    <motion.section
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      className="rounded-2xl border border-slate-700/50 bg-slate-800/40 overflow-hidden shadow-lg shadow-black/10"
+    >
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={onToggle}
+        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') onToggle(); }}
+        aria-expanded={expanded}
+        className="w-full flex items-center gap-3 px-4 sm:px-5 py-3.5 bg-linear-to-l from-slate-800/80 via-slate-800/50 to-transparent border-b border-slate-700/50 cursor-pointer select-none hover:bg-slate-800/80 transition-colors"
+      >
+        <div className={cn(
+          'size-10 rounded-xl grid place-items-center shrink-0 border',
+          isUnassigned ? 'bg-slate-500/10 border-slate-600/40' : 'bg-brand-500/15 border-brand-500/30',
+        )}>
+          {isUnassigned
+            ? <Users className="size-5 text-slate-400" />
+            : <Building2 className="size-5 text-brand-400" />}
+        </div>
+        <div className="flex-1 min-w-0">
+          <h3 className="text-[15px] font-bold text-white truncate">{displayName}</h3>
+          <p className="text-xs text-slate-400 mt-0.5">
+            {group.departments.length}{' '}
+            {translateUIText(group.departments.length === 1 ? 'قسم' : 'أقسام', locale)}
+            {' · '}{activeCount} {translateUIText('نشط', locale)}
+          </p>
+        </div>
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-900/70 border border-slate-700/60 px-3 py-1 text-xs font-semibold text-slate-200 tabular-nums shrink-0">
+          <Users className="size-3.5 text-slate-400" />
+          {group.total}
+        </span>
+        <ChevronDown className={cn('size-4 text-slate-400 transition-transform duration-200 shrink-0', expanded && 'rotate-180')} />
+      </div>
+      <AnimatePresence initial={false}>
+        {expanded && (
+          <motion.div {...collapseMotion} className="overflow-hidden">
+            <div className="divide-y divide-slate-700/30">
+              {group.departments.map((dep) => (
+                <DepartmentSection
+                  key={dep.key}
+                  dep={dep}
+                  shared={shared}
+                  expanded={isDeptExpanded(dep.key)}
+                  onToggle={() => onToggleDept(dep.key)}
+                />
+              ))}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </motion.section>
+  );
+}
+
 export default function EmployeesPage() {
   const { locale } = useLanguage();
   const { canEdit, canCreate, canUpdate, canDelete, canExport, canUpload, canSeeField, canDoAction } = usePermissions('employees');
@@ -297,10 +709,13 @@ export default function EmployeesPage() {
   const touchStartX = useRef<number | null>(null);
   const touchCurrentX = useRef<number | null>(null);
 
-  // Auto-clear highlight after 3 seconds and scroll into view
+  // Auto-clear highlight after 3 seconds and scroll into view.
+  // §EMPLOYEES-DIRECTORY: the targeted row may sit inside a collapsed
+  // company/department — expand everything first so the scroll lands.
   useEffect(() => {
     if (!highlightId) return;
 
+    expandAllSections();
     const timer = setTimeout(() => {
       setHighlightId(null);
     }, 3000);
@@ -315,6 +730,23 @@ export default function EmployeesPage() {
     return () => clearTimeout(timer);
   }, [highlightId, setHighlightId]);
 
+  // ── Excel import (§CODE-UNIQUE-PER-COMPANY) ── the sheet is
+  // imported INTO a chosen company, so update-by-code matches inside
+  // that company's bucket only — never another company's employee
+  // sharing the code. Empty selection keeps the legacy unassigned
+  // import. Departments resolve server-side from the sheet's column.
+  const [uploadOpen, setUploadOpen] = useState(false);
+  const [uploadCompanyId, setUploadCompanyId] = useState('unassigned');
+  const queryClient = useQueryClient();
+
+  const uploadCompanyOptions = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const emp of employees as Array<EnrichedEmployee>) {
+      if (emp.companyId && emp.company && !seen.has(emp.companyId)) seen.set(emp.companyId, emp.company);
+    }
+    return [...seen.entries()].sort((a, b) => a[1].localeCompare(b[1], 'ar'));
+  }, [employees]);
+
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -322,17 +754,28 @@ export default function EmployeesPage() {
     try {
       const formData = new FormData();
       formData.append('file', file);
+      if (uploadCompanyId !== 'unassigned') formData.append('companyNodeId', uploadCompanyId);
       const res = await authFetch('/api/employees/upload', {
         method: 'POST',
         body: formData,
       });
+      const body = await res.json().catch(() => null);
       if (res.ok) {
-        // React Query will auto-invalidate via mutation, but for upload we need manual
-        // The mutation onSuccess handles invalidation, so we can just let it refetch
-        window.location.reload();
+        toast.success(body?.message || 'تم استيراد الموظفين');
+        setUploadOpen(false);
+        // Refresh every surface keyed on the workforce (directory,
+        // org tree, home stats) — no full page reload needed.
+        invalidateDomains(queryClient, ['employees', 'organization']);
+      } else {
+        const message = typeof body?.error === 'string'
+          ? body.error
+          : body?.error?.message || `HTTP ${res.status}`;
+        toast.error('فشل استيراد الملف', { description: message });
       }
-    } catch {
-      // Error handled silently
+    } catch (error) {
+      toast.error('فشل استيراد الملف', {
+        description: error instanceof Error ? error.message : 'تحقق من الملف وحاول مجدداً',
+      });
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -439,11 +882,42 @@ export default function EmployeesPage() {
     setForm((prev) => ({ ...prev, departmentId: assignment.departmentId, teamNodeId: assignment.teamNodeId }));
   }, [editingEmployee, orgNodesQuery.isSuccess, orgNodes]);
 
+  // ── §CODE-UNIQUE-PER-COMPANY (live form guard) ── while typing a
+  // code, the form checks the SAME company bucket the server will
+  // enforce against: the selected org node's nearest company ancestor
+  // (null = unassigned bucket). Same code in ANOTHER company is fine;
+  // a same-company conflict blocks the save inline instead of failing
+  // at the server with a 409. Skipped until the org tree arrives so
+  // buckets are never guessed.
+  const orgFormIndex = useMemo(
+    () => buildOrgIndex(orgNodes as unknown as OrgNode[]),
+    [orgNodes],
+  );
+  const selectedCompanyNodeId = useMemo(
+    () => resolveEmployeeCompanyNodeId(orgFormIndex, { orgNodeId: pickerOrgNodeId(form) }),
+    // Intentionally narrowed: picker state change = node change; the
+    // memo must not re-run on every unrelated form keystroke.
+    [orgFormIndex, form.departmentId, form.teamNodeId],
+  );
+  const codeDuplicate = useMemo(() => {
+    if (orgNodes.length === 0) return null;
+    const codeKey = form.code.trim().toLowerCase();
+    if (!codeKey) return null;
+    for (const emp of employees as Array<Employee & { orgNodeId?: string | null; name: string }>) {
+      if (editingEmployee && emp.id === editingEmployee.id) continue;
+      if (String(emp.code ?? '').trim().toLowerCase() !== codeKey) continue;
+      if (resolveEmployeeCompanyNodeId(orgFormIndex, { orgNodeId: emp.orgNodeId ?? null }) === selectedCompanyNodeId) {
+        return emp;
+      }
+    }
+    return null;
+  }, [orgNodes, orgFormIndex, selectedCompanyNodeId, form.code, employees, editingEmployee]);
+
   // §19 — archive/restore straight from the row menu, with the
   // unified ConfirmDialog for the archive step. Uses the SAME
   // updateEmployee mutation as the edit dialog (one lifecycle path).
   const [archivingEmployee, setArchivingEmployee] = useState<Employee | null>(null);
-  const openArchiveConfirm = (emp: Employee, archive: boolean) => {
+  const openArchiveConfirm = useCallback((emp: Employee, archive: boolean) => {
     if (archive) {
       setArchivingEmployee(emp);
       return;
@@ -455,7 +929,7 @@ export default function EmployeesPage() {
         onError: (error: Error) => toast.error('فشل الاستعادة', { description: error?.message }),
       },
     );
-  };
+  }, [updateEmployee]);
 
   const handleDelete = async (id: string) => {
     const empName = employees.find((e: any) => e.id === id)?.name || '';
@@ -470,7 +944,7 @@ export default function EmployeesPage() {
     });
   };
 
-  const openEdit = (emp: Employee) => {
+  const openEdit = useCallback((emp: Employee) => {
     seededEditIdRef.current = null;
     setEditingEmployee(emp);
     setForm({
@@ -485,13 +959,14 @@ export default function EmployeesPage() {
       residence: (emp as any).residence || '',
       status: normalizeEmployeeStatus(emp.status),
     });
-  };
+  }, []);
 
   const filtered = employees.filter(
     (emp: any) =>
       emp.name.toLowerCase().includes(search.toLowerCase()) ||
       (emp.code || '').toLowerCase().includes(search.toLowerCase()) ||
       (emp.department || '').toLowerCase().includes(search.toLowerCase()) ||
+      (emp.company || '').toLowerCase().includes(search.toLowerCase()) ||
       (emp.position || '').toLowerCase().includes(search.toLowerCase()) ||
       (emp.residence || '').toLowerCase().includes(search.toLowerCase()) ||
       (emp.mobile || '').toLowerCase().includes(search.toLowerCase())
@@ -499,14 +974,56 @@ export default function EmployeesPage() {
     statusFilter === 'all' || normalizeEmployeeStatus(emp.status) === statusFilter
   );
 
+  // ── §EMPLOYEES-DIRECTORY grouping ── the filtered list becomes
+  // company buckets → department bands. Collapse state is local UI
+  // (not persisted): the directory is a browsing surface, and the
+  // search auto-expands everything it touches.
+  const companyGroups = useMemo(
+    () => buildCompanyGroups(filtered as Employee[]),
+    [filtered],
+  );
+  const [collapsedCompanies, setCollapsedCompanies] = useState<Record<string, boolean>>({});
+  const [collapsedDepartments, setCollapsedDepartments] = useState<Record<string, boolean>>({});
+  const isCompanyExpanded = useCallback((key: string) => !collapsedCompanies[key], [collapsedCompanies]);
+  const toggleCompanyExpanded = useCallback((key: string) => {
+    setCollapsedCompanies((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+  const isDeptExpanded = useCallback(
+    (companyKey: string, deptKey: string) => !collapsedDepartments[`${companyKey}::${deptKey}`],
+    [collapsedDepartments],
+  );
+  const toggleDeptExpanded = useCallback((companyKey: string, deptKey: string) => {
+    const composite = `${companyKey}::${deptKey}`;
+    setCollapsedDepartments((prev) => ({ ...prev, [composite]: !prev[composite] }));
+  }, []);
+function expandAllSections() {
+    setCollapsedCompanies({});
+    setCollapsedDepartments({});
+  }
+
+  function collapseAllSections() {
+    const companies = new Map<string, boolean>();
+    const departments = new Map<string, boolean>();
+    for (const g of companyGroups) {
+      companies.set(g.key, true);
+      for (const dep of g.departments) departments.set(`${g.key}::${dep.key}`, true);
+    }
+    setCollapsedCompanies(Object.fromEntries(companies));
+    setCollapsedDepartments(Object.fromEntries(departments));
+  }
+  const setSearchAndExpand = useCallback((v: string) => {
+    setSearch(v);
+    if (v.trim()) expandAllSections();
+  }, [expandAllSections]);
+
   // Touch handlers for swipe-to-delete (RTL: swipe left means swipe right visually)
-  const handleTouchStart = (e: React.TouchEvent, id: string) => {
+  const handleTouchStart = useCallback((e: React.TouchEvent, id: string) => {
     touchStartX.current = e.touches[0].clientX;
     touchCurrentX.current = e.touches[0].clientX;
     setSwipeId(null);
-  };
+  }, []);
 
-  const handleTouchMove = (e: React.TouchEvent, id: string) => {
+  const handleTouchMove = useCallback((e: React.TouchEvent, id: string) => {
     if (touchStartX.current === null) return;
     touchCurrentX.current = e.touches[0].clientX;
     const diff = touchStartX.current - touchCurrentX.current;
@@ -515,18 +1032,38 @@ export default function EmployeesPage() {
     } else {
       setSwipeId(null);
     }
-  };
+  }, []);
 
-  const handleTouchEnd = () => {
+  const handleTouchEnd = useCallback(() => {
     touchStartX.current = null;
     touchCurrentX.current = null;
-  };
+  }, []);
 
   const updateForm = useCallback((field: keyof EmployeeFormData, value: string) => {
     setForm((prev) => ({ ...prev, [field]: value }));
   }, []);
 
   const isSaving = createEmployee.isPending || updateEmployee.isPending;
+
+  // ── §EMPLOYEES-DIRECTORY shared row context ── one memoized object
+  // threaded through every company card; stable identities keep the
+  // section components from re-rendering on unrelated state changes.
+  const shared = useMemo<EmployeeDirectoryShared>(() => ({
+    highlightId,
+    highlightRowRef,
+    swipeId,
+    canOpenEmployee360,
+    canUpdate,
+    canDelete,
+    canSeeMobile: canSeeField('employees', 'mobile'),
+    onOpen360: openEmployee360,
+    onEdit: openEdit,
+    onDelete: setDeletingId,
+    onArchive: openArchiveConfirm,
+    onSwipeStart: handleTouchStart,
+    onSwipeMove: handleTouchMove,
+    onSwipeEnd: handleTouchEnd,
+  }), [highlightId, swipeId, canOpenEmployee360, canUpdate, canDelete, openEdit, openArchiveConfirm, handleTouchStart, handleTouchMove, handleTouchEnd]);
 
   const renderFormDialog = (title: string, open: boolean, onOpenChange: (v: boolean) => void) => (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -541,10 +1078,24 @@ export default function EmployeesPage() {
             <Input
               value={form.code}
               onChange={(e) => updateForm('code', e.target.value)}
-              className="bg-slate-800 border-slate-600 text-white"
+              className={cn(
+                'bg-slate-800 border-slate-600 text-white',
+                codeDuplicate && 'border-amber-500/60 focus-visible:ring-amber-500/40',
+              )}
               placeholder="EMP-001"
               dir="ltr"
             />
+            {/* §CODE-UNIQUE-PER-COMPANY — live same-company conflict:
+                another company may hold this code freely. */}
+            {codeDuplicate && (
+              <p className="text-[11px] text-amber-400 flex items-center gap-1.5">
+                <AlertTriangle className="size-3 shrink-0" />
+                <span>
+                  <T>هذا الكود مستخدم داخل نفس الشركة — الموظف:</T>{' '}
+                  <span className="font-semibold">{codeDuplicate.name}</span>
+                </span>
+              </p>
+            )}
           </div>
           <div className="space-y-2">
             <Label className="text-slate-300"><T>الاسم</T></Label>
@@ -685,7 +1236,7 @@ export default function EmployeesPage() {
           </Button>
           <Button
             onClick={handleSave}
-            disabled={isSaving || !form.name}
+            disabled={isSaving || !form.name || !!codeDuplicate}
             className="bg-linear-to-r from-brand-600 to-brand-700 hover:from-brand-700 hover:to-brand-800 text-white h-9 px-5 shadow-lg shadow-brand-500/20 transition-all"
           >
             {isSaving ? (
@@ -715,21 +1266,55 @@ export default function EmployeesPage() {
         } : undefined}
         actions={canUpload ? (
           <>
-            <Button
-              variant="outline"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={uploading}
-              className="border-slate-600 text-slate-300 hover:bg-slate-700"
-            >
-              {uploading ? (
-                <><Loader2 className="size-4 animate-spin" /><T> جاري الرفع...</T></>
-              ) : (
-                <>
-                  <Upload className="size-4" />
-                  <T>رفع Excel</T>
-                </>
-              )}
-            </Button>
+            <Popover open={uploadOpen} onOpenChange={setUploadOpen}>
+              <PopoverTrigger asChild>
+                <Button
+                  variant="outline"
+                  disabled={uploading}
+                  className="border-slate-600 text-slate-300 hover:bg-slate-700"
+                >
+                  {uploading ? (
+                    <><Loader2 className="size-4 animate-spin" /><T> جاري الرفع...</T></>
+                  ) : (
+                    <>
+                      <Upload className="size-4" />
+                      <T>رفع Excel</T>
+                    </>
+                  )}
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent className="w-72 bg-slate-900 border-slate-700" align="end">
+                <div className="space-y-3">
+                  <div className="space-y-1.5">
+                    <Label className="text-slate-300"><T>الشركة المستهدفة</T></Label>
+                    <Select value={uploadCompanyId} onValueChange={setUploadCompanyId}>
+                      <SelectTrigger className="bg-slate-800 border-slate-600 text-white w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="unassigned" className="text-white">
+                          <T>— بدون شركة —</T>
+                        </SelectItem>
+                        {uploadCompanyOptions.map(([id, name]) => (
+                          <SelectItem key={id} value={id} className="text-white">{name}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      <T>الكود يُطابَق داخل هذه الشركة فقط. يُسند القسم تلقائياً من عمود "القسم" في الملف عند تطابق الاسم.</T>
+                    </p>
+                  </div>
+                  <Button
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={uploading}
+                    className="w-full bg-linear-to-r from-brand-600 to-brand-700 hover:from-brand-700 hover:to-brand-800 text-white h-9"
+                  >
+                    <FileSpreadsheet className="size-4" />
+                    <T>اختيار ملف Excel</T>
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
             <input
               ref={fileInputRef}
               type="file"
@@ -741,19 +1326,19 @@ export default function EmployeesPage() {
         ) : undefined}
       />
 
-      {/* Search + M0.6-A lifecycle filter */}
+      {/* Search + M0.6-A lifecycle filter + directory expand controls */}
       <div className="flex items-center gap-3 flex-wrap">
         <div className="relative max-w-md flex-1 min-w-[240px]">
         <Search className="absolute right-3 top-1/2 -translate-y-1/2 size-4 text-slate-400" />
         <Input
           placeholder={translateUIText('بحث بالاسم، الكود، القسم، الوظيفة، أو الموبايل...', locale)}
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => setSearchAndExpand(e.target.value)}
           className="bg-slate-800 border-slate-600 text-white pr-10 placeholder:text-slate-500"
         />
         {search && (
           <button
-            onClick={() => setSearch('')}
+            onClick={() => setSearchAndExpand('')}
             className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-300"
           >
             <X className="size-4" />
@@ -773,13 +1358,35 @@ export default function EmployeesPage() {
             ))}
           </SelectContent>
         </Select>
+        {companyGroups.length > 0 && (
+          <div className="flex items-center gap-1.5 ms-auto">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={collapseAllSections}
+              className="border-slate-700/60 text-slate-400 hover:text-slate-200 hover:bg-slate-800 h-9 px-3"
+            >
+              <ChevronsDownUp className="size-4" />
+              <span className="hidden sm:inline"><T>طي الكل</T></span>
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={expandAllSections}
+              className="border-slate-700/60 text-slate-400 hover:text-slate-200 hover:bg-slate-800 h-9 px-3"
+            >
+              <ChevronsUpDown className="size-4" />
+              <span className="hidden sm:inline"><T>توسيع الكل</T></span>
+            </Button>
+          </div>
+        )}
       </div>
 
       {/* Loading */}
       {isLoading ? (
-        <div className="space-y-3">
+        <div className="space-y-4">
           {[1, 2, 3].map((i) => (
-            <div key={i} className="h-14 rounded-lg bg-slate-800 animate-pulse" />
+            <div key={i} className="h-32 rounded-2xl bg-slate-800 animate-pulse" />
           ))}
         </div>
       ) : filtered.length === 0 ? (
@@ -793,108 +1400,22 @@ export default function EmployeesPage() {
           </CardContent>
         </Card>
       ) : (
-        /* Table */
-        <motion.div
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="rounded-xl border border-slate-700/50 bg-slate-800/50 overflow-hidden"
-        >
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader>
-                <TableRow className="border-slate-700 hover:bg-transparent">
-                  <TableHead className="text-slate-400 text-sm font-medium"><T>الكود</T></TableHead>
-                  <TableHead className="text-slate-400 text-sm font-medium"><T>الاسم</T></TableHead>
-                  <TableHead className="text-slate-400 text-sm font-medium hidden sm:table-cell"><T>القسم</T></TableHead>
-                  <TableHead className="text-slate-400 text-sm font-medium hidden md:table-cell"><T>الوظيفة</T></TableHead>
-                  <TableHead className="text-slate-400 text-sm font-medium hidden lg:table-cell"><T>الإقامة</T></TableHead>
-                  <TableHead className="text-slate-400 text-sm font-medium hidden xl:table-cell"><T>الدوام</T></TableHead>
-                  <TableHead className="text-slate-400 text-sm font-medium hidden xl:table-cell"><T>الموبايل</T></TableHead>
-                  {/* §3 — the actions column renders for every viewer: the
-                      menu holds personal marks (⭐/📌) too, not just
-                      update/delete actions. */}
-                  <TableHead className="text-slate-400 text-sm font-medium"><T>إجراءات</T></TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {filtered.map((emp: any) => {
-                  const isHighlighted = emp.id === highlightId;
-                  return (
-                    <TableRow
-                      key={emp.id}
-                      ref={isHighlighted ? highlightRowRef : undefined}
-                      className={`border-slate-700/50 hover:bg-slate-700/30 relative transition-all duration-500 ${
-                        isHighlighted ? 'ring-2 ring-blue-500 bg-blue-500/5' : ''
-                      }`}
-                      onTouchStart={(e) => handleTouchStart(e, emp.id)}
-                      onTouchMove={(e) => handleTouchMove(e, emp.id)}
-                      onTouchEnd={handleTouchEnd}
-                    >
-                      <TableCell className="font-mono text-sm" dir="ltr">
-                        <EmployeeLink employeeId={emp.id} code={emp.code || '—'} compact hideAvatar textClassName="text-blue-400" />
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <EmployeeLink employeeId={emp.id} name={emp.name} department={emp.department} />
-                          {(() => {
-                            const st = normalizeEmployeeStatus(emp.status);
-                            return (
-                              <span
-                                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] leading-none ${STATUS_BADGE_CLASS[st]}`}
-                              >
-                                {EMPLOYEE_STATUS_LABELS_AR[st]}
-                              </span>
-                            );
-                          })()}
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-slate-300 hidden sm:table-cell">{emp.department || '—'}</TableCell>
-                      <TableCell className="text-slate-300 hidden md:table-cell">{emp.position || '—'}</TableCell>
-                      <TableCell className="text-slate-300 hidden lg:table-cell">{emp.residence || '—'}</TableCell>
-                      <TableCell className="text-slate-300 hidden xl:table-cell" dir="ltr">
-                        {emp.shiftStart && emp.shiftEnd ? `${emp.shiftStart} - ${emp.shiftEnd}` : '—'}
-                      </TableCell>
-                      <TableCell className="text-slate-300 hidden xl:table-cell" dir="ltr">
-                        {canSeeField('employees', 'mobile') ? emp.mobile || '—' : '—'}
-                      </TableCell>
-                      <TableCell>
-                        {/* §3 — ALL row actions inside the ONE SmartActionMenu
-                            (view/edit/favorite/pin/delete). No external
-                            duplicate buttons remain; the menu reflects the
-                            current favorite/pin state and the caller's
-                            permissions. */}
-                        <EmployeeRowActions
-                          emp={emp}
-                          canOpenEmployee360={canOpenEmployee360}
-                          canUpdate={canUpdate}
-                          canDelete={canDelete}
-                          onOpen360={openEmployee360}
-                          onEdit={openEdit}
-                          onDelete={setDeletingId}
-                          onArchive={openArchiveConfirm}
-                        />
-                      </TableCell>
-                      {/* Swipe delete indicator (mobile) */}
-                      <AnimatePresence>
-                        {swipeId === emp.id && (
-                          <motion.div
-                            initial={{ width: 0 }}
-                            animate={{ width: 80 }}
-                            exit={{ width: 0 }}
-                            className="absolute left-0 top-0 h-full bg-red-500 flex items-center justify-center sm:hidden"
-                            style={{ position: 'absolute' }}
-                          >
-                            <Trash2 className="size-5 text-white" />
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          </div>
-        </motion.div>
+        /* §EMPLOYEES-DIRECTORY — one company card (its own table
+           groups) per company; the unassigned bucket renders last as
+           "بدون شركة". Nothing mixes across companies. */
+        <div className="space-y-5">
+          {companyGroups.map((group) => (
+            <CompanySection
+              key={group.key}
+              group={group}
+              shared={shared}
+              expanded={isCompanyExpanded(group.key)}
+              onToggle={() => toggleCompanyExpanded(group.key)}
+              isDeptExpanded={(deptKey) => isDeptExpanded(group.key, deptKey)}
+              onToggleDept={(deptKey) => toggleDeptExpanded(group.key, deptKey)}
+            />
+          ))}
+        </div>
       )}
 
       {/* Add Dialog */}

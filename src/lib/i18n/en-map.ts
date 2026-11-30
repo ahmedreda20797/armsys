@@ -4346,5 +4346,8 @@ export const EN_MAP: Record<string, string> = {
   ' (تكرار ≥ 2):': ' (recurring ≥ 2):',
   'لا توجد سجلات مسجّلة لهذا الموظف ضمن النافذة.': 'No records recorded for this employee within the window.',
   'قيم حتمية من اللقطات المجمدة أولاً — الأشهر المفتوحة التاريخية تظهر كغير متاحة ولا تُعاد حسابها.': 'Deterministic values, frozen snapshots first — historically open months show as unavailable and are never recomputed.',
+  // EmployeesPage directory
+  'هذا الكود مستخدم داخل نفس الشركة — الموظف:': 'This code is already used within the same company — employee:',
+  'اختيار ملف Excel': 'Select Excel file',
 };
 

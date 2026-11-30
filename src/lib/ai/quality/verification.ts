@@ -52,8 +52,11 @@ function normalize(value: string | null | undefined): string {
  * Resolves the canonical employee record behind a UI selection.
  * Match order (deterministic, first hit wins):
  *   1. exact internal id — in case the UI value IS the record id;
- *   2. exact employee code (trimmed, case-insensitive);
+ *   2. exact employee code (trimmed, case-insensitive) — UNIQUE only;
  *   3. exact employee name (trimmed).
+ * §CODE-UNIQUE-PER-COMPANY: codes repeat across companies, so a code
+ * held by SEVERAL employees resolves only through an exact same-name
+ * match among its holders — never an arbitrary holder.
  * Returns null when nothing matches — the caller must NOT guess.
  */
 export function resolveRealEmployee(
@@ -67,8 +70,14 @@ export function resolveRealEmployee(
   if (code) {
     const byId = rows.find((r) => r.id === ui.code.trim());
     if (byId) return toResolved(byId, 'id');
-    const byCode = rows.find((r) => normalize(r.code) === code);
-    if (byCode) return toResolved(byCode, 'code');
+    const codeHolders = rows.filter((r) => normalize(r.code) === code);
+    if (codeHolders.length === 1) return toResolved(codeHolders[0], 'code');
+    if (codeHolders.length > 1 && name) {
+      const byName = codeHolders.filter((r) => normalize(r.name) === name);
+      if (byName.length === 1) return toResolved(byName[0], 'code');
+    }
+    // Ambiguous code and no disambiguating name: fall through — the
+    // name pass below may still resolve, else null (no guessing).
   }
   if (name) {
     const byName = rows.find((r) => normalize(r.name) === name);

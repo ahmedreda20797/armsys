@@ -1,9 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as XLSX from 'xlsx';
-import { findFirst, createRecord, updateRecord } from '@/lib/db';
+import { getAll, createRecord, createRecordWithId, updateRecord } from '@/lib/db';
 import { requireAuth, verifyPermission } from '@/lib/verify-permission';
 import { asScopeViewer, hasUnrestrictedEmployeeScope } from '@/lib/scope/server';
-import { DEFAULT_EMPLOYEE_STATUS } from '@/lib/organization';
+import { resolveActor } from '@/lib/auth/actor-resolver';
+import {
+  ORG_NODES_TABLE,
+  DEFAULT_EMPLOYEE_STATUS,
+  MEMBERSHIP_EVENTS_TABLE,
+  buildMembershipEvent,
+  buildOrgIndex,
+  createCompanyIdResolver,
+  findCompanyScopedCodeDuplicate,
+  findDepartmentNodeByName,
+  resolveActiveCompanyNode,
+  resolveDepartmentDisplayName,
+  type OrgNode,
+  type EmployeeCompanyInput,
+} from '@/lib/organization';
 
 const COLUMN_MAP: Record<string, string> = {
   'كود': 'code', 'كود الموظف': 'code', 'الكود': 'code', 'code': 'code',
@@ -112,10 +126,10 @@ export async function POST(request: NextRequest) {
 
     // ── BULK WRITE-SCOPE (M0.4) ──
     // The import both CREATES workforce records and UPDATES existing
-    // employees matched by code — arbitrary employees, org-unassigned
-    // on creation. Like the single-record create, it requires an
-    // UNRESTRICTED employee scope; a scoped viewer can neither create
-    // out-of-scope records nor overwrite existing ones.
+    // employees matched by code inside the target company. Like the
+    // single-record create, it requires an UNRESTRICTED employee scope;
+    // a scoped viewer can neither create out-of-scope records nor
+    // overwrite existing ones.
     const unrestricted = await hasUnrestrictedEmployeeScope(
       asScopeViewer(permCheck.user!),
       permCheck.user!.permissions,
@@ -130,6 +144,27 @@ export async function POST(request: NextRequest) {
     const formData = await request.formData();
     const file = formData.get('file') as File | null;
     if (!file) return NextResponse.json({ error: 'لم يتم اختيار ملف' }, { status: 400 });
+
+    // ── IMPORT TARGET (§CODE-UNIQUE-PER-COMPANY) ── codes are unique
+    // per COMPANY, so "match by code" is meaningless without one: the
+    // sheet of company B re-imported blindly would overwrite company
+    // A's employee "4". The caller names the target company and the
+    // server validates it is an ACTIVE company-level node — never the
+    // client's word. An empty target keeps the legacy unassigned
+    // import ("بدون شركة"), the only option for a tree with no
+    // companies; its bucket is matched against itself alone.
+    const rawCompanyNodeId = formData.get('companyNodeId');
+    if (rawCompanyNodeId !== null && typeof rawCompanyNodeId !== 'string') {
+      return NextResponse.json({ error: 'معرّف الشركة غير صالح' }, { status: 400 });
+    }
+    const orgNodes = await getAll<OrgNode>(ORG_NODES_TABLE);
+    const orgIndex = buildOrgIndex(orgNodes);
+    const companyNodeId = rawCompanyNodeId ? rawCompanyNodeId.trim() : '';
+    const companyNode = companyNodeId ? resolveActiveCompanyNode(orgIndex, companyNodeId) : null;
+    if (companyNodeId && !companyNode) {
+      return NextResponse.json({ error: 'الشركة المستهدفة غير موجودة أو غير نشطة' }, { status: 400 });
+    }
+    const targetCompanyId = companyNode?.id ?? null;
 
     const buffer = await file.arrayBuffer();
     const { rows, headers, rawHeaders } = parseExcelFile(buffer);
@@ -159,25 +194,77 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'لم يتم العثور على عمود "الاسم". الأعمدة: ' + rawHeaders.join(', ') }, { status: 400 });
     }
 
-    let imported = 0;
-    let duplicates = 0;
+    let created = 0;
+    let updated = 0;
+    let failed = 0;
+
+    // getAll returns the SHARED cache array — copy it before tracking
+    // the ids this import creates (a repeated code later in the same
+    // file must update that new record, not create a second one).
+    const workforce: EmployeeCompanyInput[] = [...(await getAll<EmployeeCompanyInput>('employees'))];
+    const companyIdOf = createCompanyIdResolver(orgIndex);
 
     for (const emp of employees) {
       try {
-        if (emp.code) {
-          const existing = await findFirst('employees', { code: emp.code });
-          if (existing) { await updateRecord('employees', existing.id, emp); imported++; duplicates++; continue; }
+        // Update-by-code, scoped to the TARGET company bucket: the
+        // same code held by another company is a different person and
+        // is never matched. One batched read up front replaces the
+        // old per-row lookup.
+        const existing = findCompanyScopedCodeDuplicate(workforce, emp.code, companyIdOf, targetCompanyId);
+        if (existing) {
+          // Profile fields only. A tree-managed employee's stored
+          // department label is left alone (the tree is authoritative
+          // and is never rewritten by a sheet value — same doctrine as
+          // org moves); a legacy unassigned record keeps its free text.
+          const { department: _sheetDepartment, ...profile } = emp;
+          await updateRecord('employees', existing.id, existing.orgNodeId ? profile : emp);
+          updated++;
+          continue;
         }
         // M0.6-A: status is stamped on CREATE only — re-importing an
         // existing employee must not resurrect an inactive/archived one.
-        await createRecord('employees', { ...emp, status: DEFAULT_EMPLOYEE_STATUS });
-        imported++;
-      } catch { duplicates++; }
+        // A new record lands on the department the row names when
+        // exactly one active department of the company carries that
+        // name, else directly on the company; the display label is
+        // DERIVED from the node, as in POST /api/employees.
+        const departmentNode = emp.department
+          ? findDepartmentNodeByName(orgIndex, targetCompanyId, emp.department)
+          : null;
+        const placementNodeId = departmentNode?.id ?? targetCompanyId;
+        const newRecord = await createRecord<EmployeeCompanyInput>('employees', {
+          ...emp,
+          department: (placementNodeId ? resolveDepartmentDisplayName(orgNodes, placementNodeId) : null) ?? emp.department,
+          orgNodeId: placementNodeId,
+          status: DEFAULT_EMPLOYEE_STATUS,
+        });
+        workforce.push({ id: newRecord.id, code: emp.code, orgNodeId: placementNodeId });
+        created++;
+
+        // First assignment ledger event — same bookkeeping as the
+        // single-record create; a ledger failure never undoes it.
+        if (placementNodeId) {
+          try {
+            const actor = await resolveActor(permCheck.user?.id);
+            const event = buildMembershipEvent({
+              employeeId: newRecord.id,
+              employeeName: emp.name,
+              previousNodeId: null,
+              nextNodeId: placementNodeId,
+              actorUserId: actor.id,
+            });
+            await createRecordWithId(MEMBERSHIP_EVENTS_TABLE, event.id, event);
+          } catch (ledgerError) {
+            console.error('membershipEvents append failed:', ledgerError);
+          }
+        }
+      } catch { failed++; }
     }
 
+    const imported = created + updated;
     return NextResponse.json({
-      message: `تم استيراد ${imported} موظف بنجاح${duplicates > 0 ? ` (${duplicates} تم تحديثهم/تخطيهم)` : ''}`,
-      imported, updated: duplicates, total: employees.length,
+      message: `تم استيراد ${imported} موظف بنجاح${companyNode ? ` إلى ${companyNode.name}` : ''}${updated > 0 ? ` (${updated} تم تحديثهم)` : ''}${failed > 0 ? ` — ${failed} لم يتم حفظهم` : ''}`,
+      imported, updated, created, failed, total: employees.length,
+      companyNodeId: targetCompanyId,
     });
   } catch (error) {
     console.error('Upload employees error:', error);

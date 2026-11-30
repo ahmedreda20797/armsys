@@ -14,6 +14,8 @@
 import { getAllBatch } from '@/lib/db';
 import type { EmployeeScopeContext } from '@/lib/scope';
 import { dedupeEmployeesByIdentity, employeeIdentityKey } from '@/lib/risk/employee-identity';
+import { loadOrgIndex } from '@/lib/reports/employee-org';
+import { attachEmployeeCompanyId } from '@/lib/organization';
 import { filterEmployeesInScope, filterRowsByEmployeeScope } from '@/lib/scope/server';
 import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
 import { getSimpleListLabels } from '@/lib/master-data/simple-lists';
@@ -42,7 +44,7 @@ export async function buildExecutiveInsightsForScope(options: BuildExecutiveInsi
   const months = [...windowMonths].sort();
   const monthSet = new Set(months);
 
-  const [batch, followUpTypeLabels] = await Promise.all([
+  const [batch, followUpTypeLabels, orgIndex] = await Promise.all([
     getAllBatch([
       'employees',
       'monthSnapshots',
@@ -56,9 +58,15 @@ export async function buildExecutiveInsightsForScope(options: BuildExecutiveInsi
     // §DYNAMIC-LABELS — configured category labels for management-facing
     // insight text (one cached master-data read, never per-record).
     getSimpleListLabels('followUpTypes'),
+    // §CODE-UNIQUE-PER-COMPANY — one cached orgNodes read scopes every
+    // identity to its company bucket, exactly as the Risk Center does.
+    loadOrgIndex(),
   ]);
 
-  const scopedEmployees = filterEmployeesInScope(batch.get('employees') || [], scopeCtx);
+  const scopedEmployees = attachEmployeeCompanyId(
+    orgIndex,
+    filterEmployeesInScope(batch.get('employees') || [], scopeCtx),
+  );
   const identityIndex = dedupeEmployeesByIdentity(scopedEmployees);
   const identityOf = (id: string | null | undefined) =>
     id ? identityIndex.identityOf(id) ?? employeeIdentityKey({ code: null, name: id }) : null;

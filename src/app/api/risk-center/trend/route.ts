@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAllBatch, getById } from '@/lib/db';
 import { dedupeEmployeesByIdentity, employeeIdentityKey } from '@/lib/risk/employee-identity';
+import { loadOrgIndex } from '@/lib/reports/employee-org';
+import { attachEmployeeCompanyId, resolveEmployeeCompanyNodeId } from '@/lib/organization';
 import { requireAuth, verifyPermission } from '@/lib/verify-permission';
 import {
   asScopeViewer,
@@ -46,6 +48,11 @@ export async function GET(request: NextRequest) {
 
     const now = new Date();
     const scopeCtx = await resolveEmployeeScopeFromDb(authScopeViewer(auth), undefined, auth.permissions);
+    // §CODE-UNIQUE-PER-COMPANY — identities are scoped to the
+    // employee's company bucket (one cached orgNodes read): codes
+    // repeat across companies by design and must never merge two
+    // humans into one series.
+    const orgIndex = await loadOrgIndex();
 
     // ── Optional single-employee mode (fail-closed scope check) ──
     let employeeIdentity: string | null = null;
@@ -59,7 +66,11 @@ export async function GET(request: NextRequest) {
       if (!employee) {
         return NextResponse.json({ error: 'الموظف غير موجود' }, { status: 404 });
       }
-      employeeIdentity = employeeIdentityKey({ code: employee.code ?? null, name: employee.name });
+      employeeIdentity = employeeIdentityKey({
+        code: employee.code ?? null,
+        name: employee.name,
+        companyId: resolveEmployeeCompanyNodeId(orgIndex, employee),
+      });
       employeeName = typeof employee.name === 'string' ? employee.name : null;
     }
 
@@ -74,7 +85,10 @@ export async function GET(request: NextRequest) {
       'capaCases',
     ]);
 
-    const scopedEmployees = filterEmployeesInScope(batch.get('employees') || [], scopeCtx);
+    const scopedEmployees = attachEmployeeCompanyId(
+      orgIndex,
+      filterEmployeesInScope(batch.get('employees') || [], scopeCtx),
+    );
     const identityIndex = dedupeEmployeesByIdentity(scopedEmployees);
     const idKey = (recordId: string | null | undefined) =>
       recordId ? identityIndex.identityOf(recordId) ?? employeeIdentityKey({ code: null, name: recordId }) : null;

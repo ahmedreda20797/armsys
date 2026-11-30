@@ -13,7 +13,7 @@ import { NextRequest } from 'next/server';
 import { getAll, getById, updateRecord } from '@/lib/db';
 import { verifyPermission } from '@/lib/verify-permission';
 import {
-  validationError, forbiddenError, notFoundError,
+  validationError, forbiddenError, notFoundError, conflictError,
   internalError, logServerFailure,
 } from '@/lib/api-error';
 import { resolveActor } from '@/lib/auth/actor-resolver';
@@ -25,6 +25,7 @@ import {
   groupEmployeesByNode,
   previewOrgImpact,
   validateMoveNode,
+  findIntroducedCompanyCodeConflicts,
   type OrgNode,
 } from '@/lib/organization';
 
@@ -44,7 +45,7 @@ export async function POST(request: NextRequest) {
 
     const [nodes, employees] = await Promise.all([
       getAll<OrgNode>(ORG_NODES_TABLE),
-      getAll<{ id: string; orgNodeId?: string | null }>('employees'),
+      getAll<{ id: string; code?: string | null; orgNodeId?: string | null }>('employees'),
     ]);
     const index = buildOrgIndex(nodes);
     const byNode = groupEmployeesByNode(employees);
@@ -54,6 +55,22 @@ export async function POST(request: NextRequest) {
 
     const validation = validateMoveNode(index, nodeId, newParentId ?? null);
     if (!validation.ok) return validationError(validation.reason);
+
+    // ── §CODE-UNIQUE-PER-COMPANY ── a node carries its whole subtree
+    // across companies: every employee below it changes company
+    // bucket with it, and a code that was legal beside its old
+    // neighbours may collide inside the target company. Simulated on
+    // a COPY of the tree before anything is written.
+    const indexAfter = buildOrgIndex(
+      nodes.map((n) => (n.id === nodeId ? { ...n, parentId: newParentId ?? null } : n)),
+    );
+    const codeConflicts = findIntroducedCompanyCodeConflicts(index, indexAfter, employees);
+    if (codeConflicts.length > 0) {
+      return conflictError(
+        `لا يمكن نقل العقدة: ${codeConflicts.length} رقم وظيفي سيتكرر داخل الشركة المستهدفة (${codeConflicts.map((c) => c.code).slice(0, 5).join('، ')}${codeConflicts.length > 5 ? '…' : ''}) — صحّح الأكواد أولاً`,
+        { conflicts: codeConflicts },
+      );
+    }
 
     const impact = previewOrgImpact(index, nodeId, byNode);
 

@@ -21,6 +21,7 @@ import {
   ORG_NODES_TABLE,
   buildOrgIndex,
   groupEmployeesByNode,
+  findIntroducedCompanyCodeConflicts,
   type OrgNode,
   type OrgNodeType,
   type OrgNodeStatus,
@@ -102,6 +103,30 @@ export async function PUT(
 
     if (Object.keys(updates).length === 0) {
       return Response.json({ success: true, unchanged: true });
+    }
+
+    // ── §CODE-UNIQUE-PER-COMPANY ── re-typing a node can MERGE two
+    // company buckets: a company node that becomes a department folds
+    // its whole workforce into the parent company, where the same
+    // codes may already exist. Simulated on a COPY of the tree before
+    // anything is written; a split (department → company) never
+    // collides and passes untouched.
+    if (updates.type !== undefined) {
+      const [nodes, employees] = await Promise.all([
+        getAll<OrgNode>(ORG_NODES_TABLE),
+        getAll<{ id: string; code?: string | null; orgNodeId?: string | null }>('employees'),
+      ]);
+      const indexBefore = buildOrgIndex(nodes);
+      const indexAfter = buildOrgIndex(
+        nodes.map((n) => (n.id === id ? { ...n, type: updates.type as OrgNodeType } : n)),
+      );
+      const codeConflicts = findIntroducedCompanyCodeConflicts(indexBefore, indexAfter, employees ?? []);
+      if (codeConflicts.length > 0) {
+        return conflictError(
+          `لا يمكن تغيير نوع العقدة: ${codeConflicts.length} رقم وظيفي سيتكرر داخل الشركة الناتجة (${codeConflicts.map((c) => c.code).slice(0, 5).join('، ')}${codeConflicts.length > 5 ? '…' : ''}) — صحّح الأكواد أولاً`,
+          { conflicts: codeConflicts },
+        );
+      }
     }
 
     await updateRecord(ORG_NODES_TABLE, id, updates);

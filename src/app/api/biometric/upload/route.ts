@@ -3,7 +3,7 @@ import * as XLSX from 'xlsx';
 import { getAll, createRecord, findFirst, deleteWhere } from '@/lib/db';
 import { verifyPermission } from '@/lib/verify-permission';
 import { asScopeViewer, hasUnrestrictedEmployeeScope } from '@/lib/scope/server';
-import { DEFAULT_EMPLOYEE_STATUS } from '@/lib/organization';
+import { DEFAULT_EMPLOYEE_STATUS, matchImportRowEmployee } from '@/lib/organization';
 
 const COLUMN_MAP: Record<string, string> = {
   'الاسم': 'name', 'اسم': 'name', 'name': 'name', 'Employee Name': 'name',
@@ -110,6 +110,10 @@ export async function POST(request: NextRequest) {
     const allEmployees = await getAll('employees');
     let imported = 0;
     let skipped = 0;
+    // §CODE-UNIQUE-PER-COMPANY — rows whose code+name cannot resolve
+    // to exactly ONE employee (several companies hold the same code)
+    // are skipped, never guessed onto a wrong record.
+    let ambiguous = 0;
     const monthsSet = new Set<string>();
 
     for (let i = headerIdx + 1; i < rawData.length; i++) {
@@ -129,11 +133,22 @@ export async function POST(request: NextRequest) {
       const month = extractMonth(date);
       if (month) monthsSet.add(month);
 
-      // Find or create employee
+      // Find or create employee. §CODE-UNIQUE-PER-COMPANY: a code is
+      // unique inside ONE company only — when several employees hold
+      // it, only the exact same-NAME record wins; the row is never
+      // attached to an arbitrary holder.
       let employeeId = '';
-      const matched = allEmployees.find((e: any) => (code && e.code === code) || e.name === name);
-      if (matched) {
-        employeeId = matched.id;
+      const match = matchImportRowEmployee(
+        allEmployees as Array<{ id: string; code?: string | null; name?: string | null }>,
+        code || null,
+        name,
+      );
+      if (match.ok) {
+        employeeId = match.employee.id;
+      } else if (match.reason === 'ambiguous') {
+        ambiguous++;
+        skipped++;
+        continue;
       } else {
         const existing = await findFirst('employees', { name });
         if (existing) {
@@ -157,7 +172,7 @@ export async function POST(request: NextRequest) {
     }
 
     return NextResponse.json({
-      message: `تم استيراد ${imported} سجل${skipped > 0 ? ` (${skipped} تم تخطيهم)` : ''}`,
+      message: `تم استيراد ${imported} سجل${skipped > 0 ? ` (${skipped} تم تخطيهم)` : ''}${ambiguous > 0 ? ` — ${ambiguous} صف الكود مكرر بين أكثر من موظف ولم يُمكن إسناده بالاسم` : ''}`,
       imported,
       skipped,
       months: Array.from(monthsSet),

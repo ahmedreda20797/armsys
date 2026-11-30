@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAllBatch } from '@/lib/db';
 import { dedupeEmployeesByIdentity, employeeIdentityKey } from '@/lib/risk/employee-identity';
+import { loadOrgIndex } from '@/lib/reports/employee-org';
+import { attachEmployeeCompanyId } from '@/lib/organization';
 import { requireAuth, verifyPermission } from '@/lib/verify-permission';
 import {
   asScopeViewer,
@@ -61,7 +63,7 @@ export async function GET(request: NextRequest) {
     }
 
     const now = new Date();
-    const [batch, followUpTypeLabels] = await Promise.all([
+    const [batch, followUpTypeLabels, orgIndex] = await Promise.all([
       getAllBatch([
         'employees',
         'attendance',
@@ -74,10 +76,17 @@ export async function GET(request: NextRequest) {
       // §DYNAMIC-LABELS — configured category labels (one cached read;
       // dynamically added/renamed types present their configured label).
       getSimpleListLabels('followUpTypes'),
+      // §CODE-UNIQUE-PER-COMPANY — one cached orgNodes read scopes the
+      // identity to the employee's company bucket, exactly as the Risk
+      // Center route does (trace and center must agree on the key).
+      loadOrgIndex(),
     ]);
 
     const scopeCtx = await resolveEmployeeScopeFromDb(authScopeViewer(auth), undefined, auth.permissions);
-    const scopedEmployees = filterEmployeesInScope(batch.get('employees') || [], scopeCtx);
+    const scopedEmployees = attachEmployeeCompanyId(
+      orgIndex,
+      filterEmployeesInScope(batch.get('employees') || [], scopeCtx),
+    );
     const identityIndex = dedupeEmployeesByIdentity(scopedEmployees);
     const employee = scopedEmployees.find((e: any) => e.id === employeeId);
     if (!employee) {

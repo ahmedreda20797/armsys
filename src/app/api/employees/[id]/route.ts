@@ -15,7 +15,13 @@ import {
   buildEmployeeRestorePatch,
   EMPLOYMENT_EVENTS_TABLE,
   buildEmploymentEvent,
+  ORG_NODES_TABLE,
+  buildOrgIndex,
+  createCompanyIdResolver,
+  findCompanyScopedCodeDuplicate,
   type EmployeeStatus,
+  type OrgNode,
+  type EmployeeCompanyInput,
 } from '@/lib/organization';
 
 export async function PUT(
@@ -98,6 +104,36 @@ export async function PUT(
       }
       if (requestedStatus !== undefined) {
         (body as Record<string, unknown>).status = requestedStatus;
+      }
+    }
+
+    // ── §CODE-UNIQUE-PER-COMPANY ── a code CHANGE is validated
+    // against the employee's OWN company bucket (nearest company-level
+    // org ancestor of the CURRENT assignment — orgNodeId cannot change
+    // through this route, it is refused above). Codes are per-company
+    // sequences: the same code in ANOTHER company never conflicts;
+    // twice inside one company would silently merge two humans in
+    // every code-keyed aggregation. Runs BEFORE the lifecycle early
+    // return so an archive/restore carrying a code edit is gated too.
+    if (body && typeof body === 'object' && 'code' in body) {
+      const requestedCode = typeof body.code === 'string' ? body.code.trim() : '';
+      const existingCode = typeof existing.code === 'string' ? existing.code.trim() : '';
+      if (requestedCode && requestedCode.toLowerCase() !== existingCode.toLowerCase()) {
+        const orgIndex = buildOrgIndex(await getAll<OrgNode>(ORG_NODES_TABLE));
+        const companyIdOf = createCompanyIdResolver(orgIndex);
+        const duplicate = findCompanyScopedCodeDuplicate(
+          await getAll<EmployeeCompanyInput>('employees'),
+          requestedCode,
+          companyIdOf,
+          companyIdOf({ orgNodeId: existing.orgNodeId ?? null }),
+          id,
+        );
+        if (duplicate) {
+          return NextResponse.json(
+            { error: `الرقم الوظيفي مستخدم بالفعل داخل نفس الشركة (${requestedCode}) — الموظف: ${duplicate.name ?? ''}` },
+            { status: 409 },
+          );
+        }
       }
     }
 

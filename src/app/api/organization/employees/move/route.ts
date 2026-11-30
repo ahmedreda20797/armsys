@@ -11,10 +11,10 @@
 // ══════════════════════════════════════════════════════════════
 
 import { NextRequest } from 'next/server';
-import { getById, updateRecord } from '@/lib/db';
+import { getAll, getById, updateRecord } from '@/lib/db';
 import { verifyPermission } from '@/lib/verify-permission';
 import {
-  validationError, forbiddenError, notFoundError,
+  validationError, forbiddenError, notFoundError, conflictError,
   internalError, logServerFailure,
 } from '@/lib/api-error';
 import { resolveActor } from '@/lib/auth/actor-resolver';
@@ -25,7 +25,11 @@ import {
   MEMBERSHIP_EVENTS_TABLE,
   buildEmployeeMovePatch,
   buildMembershipEvent,
+  buildOrgIndex,
+  createCompanyIdResolver,
+  findCompanyScopedCodeDuplicate,
   type OrgNode,
+  type EmployeeCompanyInput,
 } from '@/lib/organization';
 import { createRecordWithId } from '@/lib/db';
 
@@ -43,7 +47,7 @@ export async function POST(request: NextRequest) {
       return validationError('معرّف العقدة غير صالح');
     }
 
-    const employee = await getById<{ id: string; name: string | null; orgNodeId?: string | null }>('employees', employeeId);
+    const employee = await getById<{ id: string; name: string | null; code?: string | null; orgNodeId?: string | null }>('employees', employeeId);
     if (!employee) return notFoundError('الموظف غير موجود');
 
     const previousNodeId = employee.orgNodeId ?? null;
@@ -58,6 +62,32 @@ export async function POST(request: NextRequest) {
 
     if (previousNodeId === (orgNodeId ?? null)) {
       return Response.json({ success: true, unchanged: true });
+    }
+
+    // ── §CODE-UNIQUE-PER-COMPANY ── a transfer changes the employee's
+    // company bucket, so their code is re-validated against the TARGET
+    // company: the same code in another company was legal until this
+    // move, and would silently merge two humans inside the target.
+    // Rejected BEFORE any write — nothing above has mutated yet.
+    const employeeCode = typeof employee.code === 'string' ? employee.code.trim() : '';
+    if (employeeCode && orgNodeId) {
+      const [orgNodes, employees] = await Promise.all([
+        getAll<OrgNode>(ORG_NODES_TABLE),
+        getAll<EmployeeCompanyInput>('employees'),
+      ]);
+      const companyIdOf = createCompanyIdResolver(buildOrgIndex(orgNodes));
+      const duplicate = findCompanyScopedCodeDuplicate(
+        employees,
+        employeeCode,
+        companyIdOf,
+        companyIdOf({ orgNodeId }),
+        employeeId,
+      );
+      if (duplicate) {
+        return conflictError(
+          `لا يمكن النقل: الرقم الوظيفي ${employeeCode} مستخدم بالفعل داخل الشركة المستهدفة — الموظف: ${duplicate.name ?? ''}`,
+        );
+      }
     }
 
     // ONLY the relationship pointer — see the file header.

@@ -16,6 +16,7 @@
 import { getAll, getAllByChildEqualTo, TTL } from '@/lib/db';
 import { dedupeEmployeesByIdentity, employeeIdentityKey } from '@/lib/risk/employee-identity';
 import { loadOrgIndex, resolveEmployeeOrgLabelsMap } from '@/lib/reports/employee-org';
+import { resolveEmployeeCompanyNodeId } from '@/lib/organization';
 import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
 import { monthKeyOfDisplayDate } from '@/lib/performance-intelligence/month-attribution';
 import { buildBuckets, buildCoverage, buildHistoryTrend, buildTimeline } from './build';
@@ -206,12 +207,20 @@ export async function buildEmployeeHistory(input: BuildEmployeeHistoryInput): Pr
   });
 
   // ── Risk tables FILTERED to this employee (shared canonical counting) ──
+  // §CODE-UNIQUE-PER-COMPANY — the identity carries the employee's
+  // company bucket, the same key the Risk Center computes for them.
+  const historyCompanyId = resolveEmployeeCompanyNodeId(orgIndex, employee);
   const identity = dedupeEmployeesByIdentity([{
     id: String(employee.id ?? input.employeeId),
     name: String(employee.name ?? ''),
     code: typeof employee.code === 'string' ? employee.code : null,
+    companyId: historyCompanyId,
   }]).identityOf(input.employeeId)
-    ?? employeeIdentityKey({ code: typeof employee.code === 'string' ? employee.code : null, name: String(employee.name ?? '') });
+    ?? employeeIdentityKey({
+      code: typeof employee.code === 'string' ? employee.code : null,
+      name: String(employee.name ?? ''),
+      companyId: historyCompanyId,
+    });
   const riskTables = {
     attendance: [], // attendance factor uses STORED monthly results below
     qualityDeductions,
