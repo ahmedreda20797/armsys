@@ -237,6 +237,13 @@ export const APP_PAGES: PageConfig[] = [
   // verification, audit management, executive export. Server routes
   // enforce every action (UI hiding is never authorization).
   { id: 'standards', title: 'المعايير والامتثال', description: 'مكتبة المعايير وتقييم الفجوات والأدلة وخطط التنفيذ والتدقيق الداخلي (ISO 9001 / ISO 27001)', titleEn: 'Standards & Compliance', descriptionEn: 'Standards library, gap assessments, evidence, roadmaps, and internal audits (ISO 9001 / ISO 27001)', icon: 'Scale', permissionKey: 'standards', availableActions: ['create', 'update', 'delete', 'approve', 'manage', 'configure', 'upload', 'export'], groupId: 'quality_ctrl' },
+  // ── Phase 3B — Corporate Assessment & Development ──
+  // One page; workflow authorization is action-granular: framework
+  // management (configure/manage), assessment create/edit, evidence
+  // upload, effectiveness approval, executive export. There is no
+  // delete action — assessment history is never removed. Employee-level
+  // assessments are scope-filtered SERVER-side (§13).
+  { id: 'corporateAssessment', title: 'التقييم المؤسسي والتحسين', description: 'تقييم الأفراد والأقسام والعمليات والمنظمة، محرك التوضيح التكيفي، تحليل الأسباب الجذرية، وخطط التحسين الأسبوعية والشهرية', titleEn: 'Corporate Assessment & Development', descriptionEn: 'Employee, department, process and organization assessments, adaptive clarification, root cause analysis, weekly and monthly improvement plans', icon: 'Gauge', permissionKey: 'corporateAssessment', availableActions: ['create', 'update', 'approve', 'manage', 'configure', 'upload', 'export'], groupId: 'quality_ctrl' },
   { id: 'qualityAuditLog', title: 'سجل مراجعة الجودة', description: 'أثر التدقيق الكامل لعمليات الجودة (من أضاف ومن اعتمد)', titleEn: 'Quality Audit Log', descriptionEn: 'The complete audit trail of quality operations', icon: 'ScrollText', permissionKey: 'qualityAuditLog', availableActions: [], groupId: 'quality_ctrl' },
   // ── Smart Quality Report (Phase 4): a READ-ONLY presentation layer
   //    over the existing Performance Intelligence dataset. Mounts
@@ -373,6 +380,7 @@ export const HR_PERMISSIONS: PermissionsMap = {
   connect: 'read',
   capa: 'none',
   standards: 'read',
+  corporateAssessment: 'read',
   complaints: 'none',
   knowledgeBase: 'none',
   riskCenter: 'none',
@@ -437,6 +445,7 @@ export const MANAGER_PERMISSIONS: PermissionsMap = {
   connect: 'read',
   capa: 'read',
   standards: { level: 'edit', actions: { approve: true, export: true } },
+  corporateAssessment: { level: 'edit', actions: { create: true, update: true, upload: true, approve: true, export: true } },
   complaints: makeEditWithActions(['create', 'update', 'delete']),
   knowledgeBase: 'read',
   riskCenter: 'read',
@@ -500,6 +509,7 @@ export const QUALITY_PERMISSIONS: PermissionsMap = {
   connect: 'read',
   capa: makeEditWithActions(['create', 'update', 'delete']),
   standards: makeEditWithActions(['create', 'update', 'delete', 'approve', 'manage', 'configure', 'upload', 'export']),
+  corporateAssessment: makeEditWithActions(['create', 'update', 'approve', 'manage', 'configure', 'upload', 'export']),
   complaints: makeEditWithActions(['create', 'update', 'delete']),
   knowledgeBase: makeEditWithActions(['create', 'update', 'delete']),
   riskCenter: makeEditWithActions([]),
@@ -561,6 +571,7 @@ export const DEFAULT_PERMISSIONS: PermissionsMap = {
   connect: 'read',
   capa: 'read',
   standards: 'read',
+  corporateAssessment: 'read',
   complaints: 'read',
   knowledgeBase: 'none',
   riskCenter: 'read',
