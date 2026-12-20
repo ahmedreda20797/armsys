@@ -364,7 +364,7 @@ export function SidebarPanel({
       }}
       transition={PANEL_ENTER_SPRING}
       style={{ top, height, transformOrigin }}
-      className="absolute start-0 end-0"
+      className="pointer-events-auto absolute start-0 end-0"
     >
       <div
         id={NAV_PANEL_ID}

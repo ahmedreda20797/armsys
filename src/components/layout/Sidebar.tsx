@@ -511,7 +511,13 @@ export function Sidebar({ currentPage, onNavigate, isOpen, onToggle }: SidebarPr
             that the flyout's caret points across. The SidebarPanel
             positions itself against its open section's icon inside
             this lane (264px on tablet, 288px from lg). */}
-        <div className="absolute inset-y-1.5 start-full w-[268px] ps-1 lg:w-[292px]">
+        {/* §OVERLAY-HYGIENE — the lane itself is pointer-events:none: it is
+            ALWAYS mounted (the flyout's positioning context, and its exit
+            animation must survive), but a rendered box intercepts clicks
+            even when fully transparent — without this, a dead 268px strip
+            beside the rail swallows every interaction over the page. The
+            visible layers (flyout, editor) re-enable pointer events. */}
+        <div className="pointer-events-none absolute inset-y-1.5 start-full w-[268px] ps-1 lg:w-[292px]">
           <AnimatePresence onExitComplete={() => setRaised(false)}>
             {view && (
               <SidebarPanel
@@ -537,7 +543,7 @@ export function Sidebar({ currentPage, onNavigate, isOpen, onToggle }: SidebarPr
               and must stay anchored to the viewport. It is a workbench,
               not a flyout — full height, no caret, and its own header. */}
           {editing && (
-            <div className="absolute inset-y-0 start-1 end-0">
+            <div className="pointer-events-auto absolute inset-y-0 start-1 end-0">
               <div className={cn('flex h-full w-full flex-col overflow-hidden rounded-2xl', NAV_SURFACE_SOLID_CLASS)}>
                 {editor}
               </div>
