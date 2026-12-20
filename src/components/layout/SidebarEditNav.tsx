@@ -45,18 +45,27 @@ import {
   GripVertical,
   Loader2,
   Pencil,
+  Pin,
   Plus,
   RotateCcw,
   Save,
+  SlidersHorizontal,
+  Star,
   X,
 } from 'lucide-react';
 import { localizedPageLabel, type PageConfig } from '@/config/permissions';
 import { useLanguage } from '@/lib/i18n/language-context';
+import type { NavigationDescriptor } from '@/lib/personalization';
 import { cn } from '@/lib/utils';
 import { SIDEBAR_ICON_MAP } from '@/components/layout/sidebar-icons';
 import { SidebarGroupFrame } from '@/components/layout/SidebarGroupFrame';
 import { OverflowMenu } from '@/components/shared/OverflowMenu';
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog';
+import {
+  useFavoriteToggleAction,
+  useMarkState,
+  usePinToggleAction,
+} from '@/components/shared/NavigationMarks';
 import {
   Dialog,
   DialogContent,
@@ -75,11 +84,12 @@ import {
   moveSidebarGroup,
   moveSidebarItem,
   renameSidebarGroup,
-  sidebarGroupLabel,
   validateGroupName,
   type GroupNameProblem,
   type SidebarLayout,
 } from '@/lib/personalization/sidebar-layout';
+import { railSectionLabel, resolveRailSectionIcon, toSectionForm } from '@/lib/personalization/rail-groups';
+import { NAV_PANEL_ID, RailSectionGlyph } from '@/components/layout/SidebarNavParts';
 
 /** Pointer travel (px) before a press becomes a drag — clicks and
  *  tremor never start one. */
@@ -89,12 +99,20 @@ const EDGE_SCROLL_PX = 28;
 const EDGE_SCROLL_SPEED = 8;
 
 interface SidebarEditNavProps {
+  /** The draft's starting point — ALWAYS the materialized navigation
+   *  sections (never the raw stored groups), so the editor opens on
+   *  the exact structure the rail / panel / drawer render. */
   initialLayout: SidebarLayout;
   visiblePages: PageConfig[];
   saving: boolean;
   /** Commit the draft — awaited; a rejection keeps editing (draft preserved). */
   onDone: (layout: SidebarLayout) => Promise<void>;
   onCancel: () => void;
+  /**
+   * §NAV-UNIFIED live preview — reports every draft change so the real
+   *  rail can present the draft while the user edits.
+   */
+  onDraftChange?: (draft: SidebarLayout) => void;
 }
 
 // ── drag-session types (refs — not render state) ──
@@ -123,7 +141,53 @@ interface ItemTarget {
   offsetY: number;
 }
 
-export function SidebarEditNav({ initialLayout, visiblePages, saving, onDone, onCancel }: SidebarEditNavProps) {
+// ── §NAV-UNIFIED — pin / favorite controls on every editor row ──
+// These are NOT part of the layout draft: they write their own
+// preference fields immediately (the same actions as the ⋮ menu), so
+// the ⭐ workspace rail button and its panel update at once.
+function EditRowMarks({ page }: { page: PageConfig }) {
+  const { locale, t } = useLanguage();
+  const descriptor = useMemo<NavigationDescriptor>(
+    () => ({ targetType: 'page', route: page.id, label: page.title }),
+    [page],
+  );
+  const { favoriteActive, pinActive } = useMarkState(descriptor);
+  const toggleFavorite = useFavoriteToggleAction();
+  const togglePin = usePinToggleAction();
+  const label = localizedPageLabel(page.id, locale);
+  return (
+    <span className="flex shrink-0 items-center gap-0.5 pe-1">
+      <button
+        type="button"
+        onClick={() => void togglePin(descriptor)}
+        aria-pressed={pinActive}
+        aria-label={`${pinActive ? t('sidebar.unpinPage') : t('sidebar.pinPage')} — ${label}`}
+        title={pinActive ? t('sidebar.unpinPage') : t('sidebar.pinPage')}
+        className={cn(
+          'grid size-6 place-items-center rounded-md outline-none transition-colors hover:bg-slate-700/60 focus-visible:ring-2 focus-visible:ring-brand-500/50',
+          pinActive ? 'text-cyan-400' : 'text-slate-600 hover:text-slate-300',
+        )}
+      >
+        <Pin className={cn('size-3.5', pinActive && 'fill-cyan-400')} aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        onClick={() => void toggleFavorite(descriptor)}
+        aria-pressed={favoriteActive}
+        aria-label={`${favoriteActive ? t('sidebar.removeFavorite') : t('sidebar.addFavorite')} — ${label}`}
+        title={favoriteActive ? t('sidebar.removeFavorite') : t('sidebar.addFavorite')}
+        className={cn(
+          'grid size-6 place-items-center rounded-md outline-none transition-colors hover:bg-slate-700/60 focus-visible:ring-2 focus-visible:ring-brand-500/50',
+          favoriteActive ? 'text-amber-400' : 'text-slate-600 hover:text-slate-300',
+        )}
+      >
+        <Star className={cn('size-3.5', favoriteActive && 'fill-amber-400')} aria-hidden="true" />
+      </button>
+    </span>
+  );
+}
+
+export function SidebarEditNav({ initialLayout, visiblePages, saving, onDone, onCancel, onDraftChange }: SidebarEditNavProps) {
   const { t, locale } = useLanguage();
 
   const [draft, setDraft] = useState<SidebarLayout>(() => initialLayout);
@@ -138,9 +202,24 @@ export function SidebarEditNav({ initialLayout, visiblePages, saving, onDone, on
     setAnnounce({ id: announceSeq.current, msg });
   }, []);
 
+  // §NAV-UNIFIED — the ONE mutation path. Every change lands in
+  // "section form" (toSectionForm): the draft always reads exactly as
+  // the navigation resolves it, so deleting the last custom section or
+  // pressing Reset shows the canonical sections here AND in the rail.
   const applyDraft = useCallback((fn: (d: SidebarLayout) => SidebarLayout | null) => {
-    setDraft((prev) => fn(prev) ?? prev);
-  }, []);
+    setDraft((prev) => {
+      const next = fn(prev);
+      if (!next || next === prev) return prev;
+      return toSectionForm(next, visiblePages, locale);
+    });
+  }, [visiblePages, locale]);
+
+  // §NAV-UNIFIED live preview — hand each draft to the orchestrator so
+  // the real rail presents it while the user edits (one frame later;
+  // draft changes only happen on drop / keyboard moves).
+  useEffect(() => {
+    onDraftChange?.(draft);
+  }, [draft]);
 
   // ── item metadata (registry-owned: labels, icons) ──
   const pageById = useMemo(() => new Map(visiblePages.map((p) => [p.id, p])), [visiblePages]);
@@ -383,7 +462,8 @@ export function SidebarEditNav({ initialLayout, visiblePages, saving, onDone, on
     (groupId: string) => {
       const g = draft.groups.find((x) => x.id === groupId);
       // §PRESENTATION-BOUNDARY — a vanished group id never renders raw.
-      return g ? sidebarGroupLabel(g, locale) : (locale === 'en' ? 'Group' : 'مجموعة');
+      // §NAV-UNIFIED — the ONE label authority shared with the rail.
+      return g ? railSectionLabel(g, locale) : (locale === 'en' ? 'Group' : 'مجموعة');
     },
     [draft, locale],
   );
@@ -411,19 +491,40 @@ export function SidebarEditNav({ initialLayout, visiblePages, saving, onDone, on
 
   return (
     <MotionConfig reducedMotion="user">
+      {/* ── §NAV-UNIFIED header — the editor announces itself with the
+          same header anatomy (h-14 · glyph chip · title · divider) as
+          the rail and the flyout: one navigation family. ── */}
+      <header className="flex h-14 shrink-0 items-center gap-2.5 px-3">
+        <span
+          aria-hidden="true"
+          className="grid size-8 shrink-0 place-items-center rounded-lg border border-slate-700/50 bg-slate-800/50 text-brand-300"
+        >
+          <SlidersHorizontal className="size-4" />
+        </span>
+        <h2 id={`${NAV_PANEL_ID}-title`} className="min-w-0 flex-1 truncate text-sm font-semibold text-white">
+          {t('sidebar.editSidebar')}
+        </h2>
+      </header>
+      <div aria-hidden="true" className="mx-3 h-px shrink-0 bg-slate-800/70" />
       <div
         ref={navRef}
-        className="flex-1 overflow-y-auto py-3 px-3 arm-scroll"
+        className="arm-scroll min-h-0 flex-1 overflow-y-auto px-3 py-3"
         aria-label={t('sidebar.editOrderAria')}
       >
-        <p className="text-[10px] text-slate-500 px-2 pb-2 leading-relaxed">
+        <p className="px-2 pb-2 text-[11px] leading-relaxed text-slate-500">
           {t('sidebar.editHint')}
         </p>
 
         <div ref={contentRef} className="relative space-y-2">
           {draft.groups.map((group, groupIndex) => {
             const isMain = group.id === MAIN_GROUP_ID;
-            const label = sidebarGroupLabel(group, locale);
+            // §NAV-UNIFIED — the same label AND the same glyph the
+            // rail / panel / drawer render for this section.
+            const label = railSectionLabel(group, locale);
+            const groupPages = group.items
+              .map((it) => pageById.get(it.id))
+              .filter((p): p is PageConfig => Boolean(p));
+            const groupIcon = resolveRailSectionIcon(group.id, groupPages);
             const menuItems = [
               ...(!isMain ? [{
                 key: 'rename',
@@ -465,8 +566,10 @@ export function SidebarEditNav({ initialLayout, visiblePages, saving, onDone, on
                   <div aria-hidden="true" className="sidebar-drop-line sidebar-drop-line-group" style={{ top: -5 }} />
                 )}
                 <SidebarGroupFrame open className="p-1">
-                  {/* header — grip + name + overflow menu */}
-                  <div className="flex items-center gap-1 pr-1 group/header">
+                  {/* header — grip · rail glyph · name · overflow menu.
+                      The glyph is the SAME icon the rail shows for this
+                      section, so the editor reads as the navigation. */}
+                  <div className="flex items-center gap-1.5 pe-1 ps-0.5 group/header">
                     <button
                       type="button"
                       data-sb-handle="group"
@@ -493,7 +596,10 @@ export function SidebarEditNav({ initialLayout, visiblePages, saving, onDone, on
                     >
                       <GripVertical className="size-3.5" aria-hidden="true" />
                     </button>
-                    <span className="flex-1 text-start text-[10px] font-bold tracking-wide whitespace-nowrap text-slate-400 truncate" title={label}>
+                    <span aria-hidden="true" className="grid size-5 shrink-0 place-items-center text-brand-300">
+                      <RailSectionGlyph icon={groupIcon} className="size-4" />
+                    </span>
+                    <span className="flex-1 text-start text-[11px] font-bold tracking-wide whitespace-nowrap text-slate-300 truncate" title={label}>
                       {label}
                     </span>
                     <OverflowMenu items={menuItems} label={`${t('sidebar.groupActions')} — ${label}`} />
@@ -502,14 +608,20 @@ export function SidebarEditNav({ initialLayout, visiblePages, saving, onDone, on
                   {/* items */}
                   <div data-sb-items="true" className="relative mt-0.5 space-y-0.5">
                     {group.items.length === 0 && (
-                      <p className={cn(
-                        'px-6 py-2 text-[10px] text-center rounded-lg border border-dashed transition-colors',
-                        itemTarget?.groupId === group.id
-                          ? 'border-brand-500/40 text-brand-300'
-                          : 'border-slate-700/40 text-slate-600',
-                      )}>
-                        {t('sidebar.emptyGroup')}
-                      </p>
+                      <div
+                        className={cn(
+                          'px-3 py-2 rounded-lg border border-dashed transition-colors text-center',
+                          itemTarget?.groupId === group.id
+                            ? 'border-brand-500/40 text-brand-300'
+                            : 'border-slate-700/40 text-slate-600',
+                        )}
+                      >
+                        <p className="text-[10px] font-semibold">{t('sidebar.emptyGroup')}</p>
+                        {/* §NAV-UNIFIED — an empty section is never a
+                            navigation section: say so instead of letting
+                            the editor promise something the rail hides. */}
+                        <p className="mt-0.5 text-[10px] leading-relaxed">{t('sidebar.emptyGroupHint')}</p>
+                      </div>
                     )}
                     {group.items.map((item) => {
                       const page = pageById.get(item.id);
@@ -563,6 +675,8 @@ export function SidebarEditNav({ initialLayout, visiblePages, saving, onDone, on
                           <span className="flex-1 min-w-0 truncate text-xs text-slate-200" title={label}>
                             {label}
                           </span>
+                          {/* §NAV-UNIFIED — pin / favorite, right on the row */}
+                          <EditRowMarks page={page} />
                         </motion.div>
                       );
                     })}
@@ -600,8 +714,9 @@ export function SidebarEditNav({ initialLayout, visiblePages, saving, onDone, on
           </button>
         </div>
 
-        {/* footer — Cancel discards the draft; Done validates + persists */}
-        <div className="border-t border-slate-700/50 mt-3 -mx-3 px-3 py-3 flex items-center gap-2 bg-slate-900/95">
+        {/* footer — Cancel discards the draft; Done validates + persists.
+            Sticky within the scroll body: always reachable in long lists. */}
+        <div className="sticky bottom-0 z-10 -mx-3 mt-3 flex items-center gap-2 border-t border-slate-700/50 bg-slate-900/95 px-3 py-3">
           <button
             type="button"
             onClick={onCancel}

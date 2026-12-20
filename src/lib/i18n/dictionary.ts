@@ -87,7 +87,9 @@ export const DICTIONARY = {
   // §SIDEBAR-WORKSPACE — the old order-only hint is replaced by the
   // workspace edit hint (the old text claimed "order only", which is
   // no longer true).
-  'sidebar.editHint': { ar: 'اسحب العناصر من المقبض لإعادة الترتيب أو النقل بين المجموعات — التغييرات تُطبّق عند الحفظ.', en: 'Drag items by the handle to reorder or move them between groups — changes apply when you save.' },
+  // §NAV-UNIFIED — the editor works on the SAME sections the rail shows;
+  // the rail beside it previews the draft live.
+  'sidebar.editHint': { ar: 'اسحب العناصر من المقبض لإعادة الترتيب أو النقل بين الأقسام. شريط الأيقونات المجاور يعرض معاينة مباشرة لترتيبك — ويُحفظ عند الضغط على «تم».', en: 'Drag items by the handle to reorder or move them between sections. The icon rail beside the editor previews your arrangement live — it is saved when you press Done.' },
   'sidebar.moveUp': { ar: 'نقل لأعلى', en: 'Move up' },
   'sidebar.moveDown': { ar: 'نقل لأسفل', en: 'Move down' },
   'sidebar.awaitingApproval': { ar: 'بانتظار الاعتماد', en: 'awaiting approval' },
@@ -99,6 +101,8 @@ export const DICTIONARY = {
   // user-created group names are USER CONTENT and never pass through
   // localization (§32).
   'sidebar.mainGroup': { ar: 'الرئيسية', en: 'Main' },
+  // §NAV-FLOAT — the floating rail's pinned & favorites workspace panel.
+  'sidebar.workspace': { ar: 'المثبتة والمفضلة', en: 'Pinned & Favorites' },
   'sidebar.editSidebar': { ar: 'تحرير القائمة', en: 'Edit sidebar' },
   'sidebar.editDone': { ar: 'تم', en: 'Done' },
   'sidebar.newGroup': { ar: 'مجموعة جديدة', en: 'New group' },
@@ -111,13 +115,15 @@ export const DICTIONARY = {
   'sidebar.deleteGroup': { ar: 'حذف المجموعة', en: 'Delete group' },
   'sidebar.deleteGroupDescription': { ar: 'سيتم حذف المجموعة فقط — تنتقل صفحاتها إلى مجموعة الرئيسية تلقائياً ولن يُفقد أي عنصر.', en: 'Only the group is deleted — its pages move to the Main group automatically; no navigation item is lost.' },
   'sidebar.resetLayout': { ar: 'إعادة ضبط القائمة', en: 'Reset sidebar layout' },
-  'sidebar.resetLayoutDescription': { ar: 'تعود القائمة إلى التنظيم الافتراضي (مجموعة رئيسية واحدة). لا تتأثر صلاحياتك أو تفضيلاتك الأخرى.', en: 'The sidebar returns to the default organization (one Main group). Your permissions and other preferences are unaffected.' },
+  'sidebar.resetLayoutDescription': { ar: 'تعود القائمة إلى التنظيم الافتراضي: أقسام النظام بترتيبها الأصلي وصفحاتها الداخلية. لا تتأثر صلاحياتك أو تفضيلاتك الأخرى.', en: 'The sidebar returns to the default organization: the system sections in their original order with their pages. Your permissions and other preferences are unaffected.' },
   'sidebar.layoutSaved': { ar: 'تم حفظ تنظيم القائمة', en: 'Sidebar layout saved' },
   'sidebar.layoutSaveFailed': { ar: 'تعذر حفظ تنظيم القائمة', en: 'Failed to save sidebar layout' },
   'sidebar.itemHandle': { ar: 'سحب العنصر — Alt مع الأسهم للترتيب بلوحة المفاتيح', en: 'Drag item — Alt+Arrow keys to reorder' },
   'sidebar.groupHandle': { ar: 'سحب المجموعة — Alt مع الأسهم للترتيب بلوحة المفاتيح', en: 'Drag group — Alt+Arrow keys to reorder' },
   'sidebar.groupActions': { ar: 'إجراءات المجموعة', en: 'Group actions' },
-  'sidebar.emptyGroup': { ar: 'مجموعة فارغة — أفلت عنصراً هنا', en: 'Empty group — drop items here' },
+  'sidebar.emptyGroup': { ar: 'مجموعة فارغة — أفلت صفحات هنا', en: 'Empty section — drop pages here' },
+  // §NAV-UNIFIED — an empty section is never a navigation section.
+  'sidebar.emptyGroupHint': { ar: 'لا تظهر في التنقل، وتُحذف عند الحفظ إذا بقيت فارغة', en: 'Not shown in navigation — removed on save if left empty' },
   'sidebar.moveGroupUp': { ar: 'نقل المجموعة لأعلى', en: 'Move group up' },
   'sidebar.moveGroupDown': { ar: 'نقل المجموعة لأسفل', en: 'Move group down' },
   'sidebar.announceItemMoved': { ar: 'تم نقل العنصر', en: 'Item moved' },

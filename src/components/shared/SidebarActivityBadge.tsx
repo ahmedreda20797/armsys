@@ -19,7 +19,10 @@ export type SidebarBadgeTone = 'violet' | 'amber';
 
 const TONE_STYLES: Record<SidebarBadgeTone, { pill: string; dot: string }> = {
   violet: {
-    pill: 'bg-brand-500/25 border border-brand-300/40 text-brand-100',
+    // §NAV-FLOAT — tint + text are both light-theme-remapped utilities
+    // (globals.css §LIGHT BADGE SURFACES / TEXT): the pill sits on the
+    // main navigation surface in dark AND light, so it must read on both.
+    pill: 'bg-brand-500/20 text-brand-300',
     dot: 'bg-brand-400',
   },
   amber: {

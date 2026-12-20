@@ -18,10 +18,10 @@
 //       quick-actions menu trigger for the rest. Nothing page-specific
 //       is hardcoded here; pages with no registration render none.
 //
-//  The desktop sidebar collapse control stays OUT of the header — the
-//  sidebar surface owns its own pin/collapse affordances (Sidebar.tsx).
-//  The mobile Menu button stays: on <lg the sidebar is an overlay and
-//  this is its only opener.
+//  The desktop sidebar controls stay OUT of the header — the floating
+//  rail and its click-open panel own their own affordances (Sidebar.tsx,
+//  §NAV-FLOAT). The mobile Menu button stays: below md the sidebar is
+//  the overlay drawer and this is its only opener.
 // ══════════════════════════════════════════════════════════════
 
 import React from 'react';
@@ -29,7 +29,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { Bell, LogOut, Menu, Plus, UserCircle, Zap } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import type { AuthUser } from '@/types';
-import { useIsDesktop, useIsMobile } from '@/hooks/use-mobile';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { useNotificationContext } from '@/contexts/NotificationContext';
 import { useLanguage } from '@/lib/i18n/language-context';
 import { useAppStore, type HeaderContextualAction } from '@/lib/store';
@@ -258,18 +258,13 @@ function HeaderProfileMenu({ user, onLogout }: { user: AuthUser | null; onLogout
 export function Header() {
   const { user, logout } = useAuth();
   const { locale, t } = useLanguage();
-  // §SIDEBAR-TABLET — desktop (≥1024) is the only range where the
-  // sidebar may live in the layout; below it the drawer is the only
-  // surface, so the hamburger must exist there too.
-  const isDesktop = useIsDesktop();
+  // §NAV-FLOAT — the floating rail is part of the layout from md up
+  // (tablet included), so the drawer is a mobile-only surface and this
+  // button is its only opener. No redundant chrome on wider screens.
+  const isMobile = useIsMobile();
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
-  // §SIDEBAR-V2: when the sidebar is UNPINNED it has no layout
-  // footprint — this menu button (desktop + mobile) is its opener.
-  // When PINNED (desktop only), the sidebar is always visible in the
-  // layout and the button disappears (no redundant chrome).
-  const sidebarPinned = useAppStore((s) => s.sidebarPinned);
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
-  const showMenuButton = !isDesktop || !sidebarPinned;
+  const showMenuButton = isMobile;
   // §5: the notification PANEL is the shared NotificationCenterPopover
   // (Radix Popover — portal, Escape, compact rows, contained scrolling,
   // store-driven open requests). The Header keeps only the unread
@@ -303,12 +298,14 @@ export function Header() {
         <div className="flex items-center gap-1.5 min-w-0 flex-1">
           {showMenuButton && (
             <motion.button
+              type="button"
               onClick={toggleSidebar}
-              className="p-2 rounded-lg text-slate-400 hover:bg-slate-800 transition-colors shrink-0"
+              className="p-2 rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white transition-colors shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60"
               whileTap={{ scale: 0.9 }}
               whileHover={{ scale: 1.05 }}
               aria-label={t('header.openMenu')}
               aria-expanded={sidebarOpen}
+              aria-controls={sidebarOpen ? 'app-navigation-drawer' : undefined}
             >
               <Menu className="h-5 w-5" />
             </motion.button>

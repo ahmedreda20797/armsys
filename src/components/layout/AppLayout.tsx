@@ -122,16 +122,17 @@ export function AppLayout({ children }: AppLayoutProps) {
 
   return (
     <div className="min-h-screen bg-slate-950" data-print-hide>
-      {/* ═══ §SIDEBAR-V2 LAYOUT ARCHITECTURE ═══
+      {/* ═══ §NAV-FLOAT LAYOUT ARCHITECTURE ═══
           FLEX SIBLINGS, not overlapping fixed layers:
-            [Sidebar — in-flow sticky column when pinned]
+            [Sidebar — floating icon rail, a sticky in-flow column]
             [Main column — Header + page content]
-          The pinned sidebar is a real layout participant, so the
-          content ALWAYS responds to its width and the header can
-          never cover it. Overlay modes (unpinned drawer, mobile,
-          hover preview) render fixed ABOVE the header by the
-          z-contract: header z-30 < overlay sidebar z-40/50. The
-          Sidebar owns all of its modes internally. */}
+          The rail is a real layout participant (72px incl. its
+          gutter), so the content ALWAYS respects its width and the
+          header can never cover it. The rail's click-open secondary
+          panel renders as an overlay INSIDE that column (z-40 above
+          the header z-30) and never reflows the content; the mobile
+          drawer renders fixed above both (z-40 / z-50). The Sidebar
+          owns all of its modes internally. */}
       <div className="flex min-h-screen">
         <Sidebar
           currentPage={currentPage}

@@ -1186,6 +1186,44 @@ input:focus::placeholder {
 }
 
 /* ═══════════════════════════════════════════════════════════
+   FLOATING NAVIGATION RAIL — §NAV-FLOAT
+   The rail's section list scrolls without a visible scrollbar: a
+   track would eat a slice of the 60px rail. Wheel, trackpad and
+   keyboard scrolling are unaffected. Everything else the rail, its
+   secondary panel and the mobile drawer draw with is plain Tailwind
+   (theme-aware through the §LIGHT remaps above).
+   ═══════════════════════════════════════════════════════════ */
+
+.nav-rail-scroll {
+  scrollbar-width: none;
+}
+.nav-rail-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* ═══════════════════════════════════════════════════════════
+   FLOATING NAV CARET — §NAV-FLOAT
+   The flyout's tie to its rail icon: a small diamond tab (rotated
+   square) straddling the flyout's rail-facing edge, centered on the
+   open section's icon (top is a motion value from SidebarPanel).
+   Borderless and painted after the shell, so it MERGES with the shell
+   instead of cutting a seam across its border; only the protruding
+   half reads as a pointer aimed at the icon.
+   ═══════════════════════════════════════════════════════════ */
+.nav-caret {
+  position: absolute;
+  inset-inline-start: -7px;
+  width: 9px;
+  height: 9px;
+  transform: rotate(45deg);
+  /* solid equivalent of the dark glass surface (slate-900) */
+  background: oklch(0.208 0.042 265.755);
+}
+html.light .nav-caret {
+  background: color-mix(in srgb, var(--light-elev) 90%, var(--light-surface));
+}
+
+/* ═══════════════════════════════════════════════════════════
    SIDEBAR EDIT WORKSPACE — §SIDEBAR-WORKSPACE drag & drop
    Premium-quiet feedback: a thin Qnalys insertion line, a faint
    ambient accent on the group under the pointer, and a small
