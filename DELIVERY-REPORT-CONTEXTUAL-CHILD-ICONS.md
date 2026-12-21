@@ -46,3 +46,23 @@ No other file was touched. No CSS additions were needed — the group is built f
 - When a section has many children, the rail's scrollable area grows; the scrollbar is intentionally invisible (`nav-rail-scroll`) and wheel/keyboard scrolling still work.
 - Mobile/tablet keep their existing presentations (drawer accordions; the tablet rail does show the contextual group as part of the same compact rail).
 - Authenticated acceptance testing (§4.6) is outstanding.
+
+---
+
+## 6. Hotfix (same day) — dead click strip beside the rail (§OVERLAY-HYGIENE)
+
+**Reported:** after this feature landed, a ~268px band immediately beside the rail swallowed every interaction with the page (e.g. the date-range control in the header could not be clicked), while areas further from the rail kept working.
+
+**Root cause (mine, introduced in the flyout refactor):** the flyout "lane" — the `absolute start-full w-[268px]` positioning context that holds the flyout and the editor — is ALWAYS mounted (it must be, so the exit animation survives and the flyout has its measuring parent). A rendered box intercepts pointer events even when it is fully transparent, and the lane sits at the aside's raised stacking level. So a transparent strip covered the page edge next to the rail.
+
+**Fix (3 class-level changes, no logic touched):**
+- `src/components/layout/Sidebar.tsx` — the lane: `pointer-events-none` (always transparent to the pointer); the editor layer wrapper: `pointer-events-auto`.
+- `src/components/layout/SidebarPanel.tsx` — the flyout shell: `pointer-events-auto`.
+
+Result: the page beneath the lane is fully interactive; the flyout and the editor re-enable pointer events only while they are actually shown.
+
+**Verification (actual):**
+- ESLint (`Sidebar.tsx`, `SidebarPanel.tsx`): exit 0. `tsc --noEmit` (full project): exit 0.
+- Mechanism proof in a real browser (in-app browser, isolated hit-test page served from a throwaway local server on port 3111 that reproduced the exact structure: RTL, fixed 72px rail, always-mounted 268px lane, a button underneath). `document.elementFromPoint` on the covered button: **before** the fix → `blocked by: lane`; **after** applying `pointer-events: none` to the lane → `date-button (clickable)`; the rail itself remained the hit target at its own coordinates. The probe server and its file were removed afterwards; the dev server on :3000 was never touched.
+- App smoke after the fix: `http://localhost:3000/` mounts (RTL login page), no Next.js error dialog/toast.
+- Not performed: the click on the real authenticated page (the sidebar only mounts after sign-in; no credentials, login not bypassed). Please confirm the date-range control and the area next to the rail respond on your signed-in session.

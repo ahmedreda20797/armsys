@@ -150,6 +150,41 @@ export const DATA_ITEM_STATUS_AR: Record<string, string> = {
   not_applicable: 'غير منطبقة',
 };
 
+/** §4 — transparent evidence-source statuses (manifest). */
+export const EVIDENCE_STATUS_AR: Record<string, string> = {
+  LOADED_WITH_DATA: 'متوفرة ببيانات داخل الفترة',
+  LOADED_NO_DATA: 'مقروءة — لا توجد سجلات',
+  NOT_AVAILABLE: 'غير متاحة في النظام أصلاً',
+  INSUFFICIENT_DATA: 'بيانات جزئية غير كافية',
+  ACCESS_DENIED: 'محجوبة — غير مصرح لك بهذا المصدر',
+  COLLECTION_FAILED: 'فشل جمعها — لن تُعامل كصفر',
+  NOT_APPLICABLE: 'غير منطبقة على هذا الموضوع',
+};
+
+/** §3 — the explicit assessment-period kinds. */
+export const PERIOD_KIND_AR: Record<string, string> = {
+  month: 'الشهر الحالي',
+  previous_month: 'الشهر السابق',
+  last_3_months: 'آخر 3 أشهر',
+  last_6_months: 'آخر 6 أشهر',
+  last_12_months: 'آخر 12 شهراً',
+  custom_range: 'نطاق مخصص',
+  full_history: 'السجل الكامل',
+};
+
+export const PRELIMINARY_NOTE_AR = 'استنتاجات أولية من البيانات المجمعة — ليست نتائج مؤكدة وتحتاج تحققاً بشرياً';
+
+/** §6 — advisory responsibility classifications (plain Arabic). */
+export const RESPONSIBILITY_AR: Record<string, string> = {
+  EMPLOYEE_RELATED: 'مرتبط بالموظف',
+  DIRECT_MANAGER_RELATED: 'مرتبط بالمدير المباشر',
+  DEPARTMENT_RELATED: 'مرتبط بالقسم',
+  PROCESS_RELATED: 'مرتبط بالعملية/الإجراء',
+  ORGANIZATION_RELATED: 'مرتبط بالمنظمة',
+  EXTERNAL_FACTOR: 'عامل خارجي',
+  UNDETERMINED: 'غير محدد — يحتاج تحقيقاً',
+};
+
 /** Plain-Arabic investigation options (§9.2) — ordinary managers see the
  *  business question first; technical names stay secondary/admin-only. */
 export const RCA_PLAIN_AR: Record<string, { label: string; hint: string }> = {

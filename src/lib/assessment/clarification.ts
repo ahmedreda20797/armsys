@@ -17,10 +17,14 @@
 // ══════════════════════════════════════════════════════════════
 
 import type {
-  AssessmentDimension, ClarificationQuestion, FrameworkCriterion, GapImpact, GapKind,
+  AssessmentDimension, ClarificationQuestion, EvidenceManifest, FrameworkCriterion, GapImpact, GapKind,
 } from './types';
 
 export const MAX_ACTIVE_QUESTIONS = 5;
+/** §5 — waves continue while material gaps remain; the TOTAL guard is a
+ *  practical anti-runaway safeguard (40 questions per assessment), not
+ *  an artificial cap on useful questions. */
+export const MAX_TOTAL_QUESTIONS = 40;
 
 const IMPACT_RANK: Record<GapImpact, number> = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
 
@@ -56,6 +60,10 @@ export interface GapSpec {
   criterionId: string | null;
   dimension: AssessmentDimension | null;
   generationReason: string;
+  /** Arabic summary of the triggering evidence (shown under the reason). */
+  evidenceSummary?: string;
+  /** source record ids the gap rests on (traceability, capped). */
+  evidenceBasis?: string[];
   question: string;
   answerType: ClarificationQuestion['answerType'];
   options?: string[];
@@ -71,6 +79,10 @@ const DEFAULT_QUESTIONS: Record<GapKind, string> = {
   compliance_evidence_gap: 'هل يمكن إرفاق الدليل الناقص لدعم المتطلب المعلق من مكتبة المعايير؟',
   manager_confirmation: 'هل تؤكد الإدارة توثيق المتابعة والتصحيح للفترة المقيَّمة؟',
   missing_scope_definition: 'هل هناك خطة معتمدة لسد هذه الفجوة التوثيقية؟',
+  kpi_unexplained_decline: 'نتائج المؤشرات تراجعت خلال الفترة — ما العامل المسؤول عن التراجع؟',
+  kpi_missing_months: 'هل توجد أسباب موثقة لعدم احتساب قيم المؤشرات خلال بعض أشهر الفترة؟',
+  complaints_unresolved: 'شكاوى العملاء ما زالت مفتوحة خلال الفترة — ما وضع معالجة أسبابها الجذرية؟',
+  attendance_pattern: 'هل توجد مبررات موثقة (إجازات/ظروف معتمدة) لنمط الحضور خلال الفترة؟',
   custom: 'هل يمكن توضيح هذه النقطة؟',
 };
 
@@ -185,14 +197,180 @@ export function detectGaps(
   return gaps;
 }
 
-// ── Answer → follow-up gaps (adaptive flow, §6.3) ──────────────
+// ── Evidence-driven gap detection (§5.A — from the collected manifest) ──
 
-/** Deterministic follow-ups: an answer can CREATE new targeted gaps. */
+/** Minimal criterion slice the evidence gaps attach to. */
+export interface EvidenceGapCriterion {
+  id: string;
+  dimension: AssessmentDimension;
+}
+
+function firstCriterionOf(
+  criteria: EvidenceGapCriterion[],
+  dimension: AssessmentDimension,
+): EvidenceGapCriterion | null {
+  return criteria.find((c) => c.dimension === dimension) ?? null;
+}
+
+/**
+ * §5.A — material gaps derived from the COLLECTED EVIDENCE (the §4
+ * manifest facts), not from empty fields. Every gap cites its evidence
+ * (summary + record ids) and targets the criterion its answer can
+ * change. Questions the records already answer never fire here.
+ */
+export function detectEvidenceGaps(
+  manifest: EvidenceManifest,
+  criteria: EvidenceGapCriterion[],
+): GapSpec[] {
+  const gaps: GapSpec[] = [];
+  const source = (key: string) => manifest.sources.find((s) => s.key === key) ?? null;
+  const periodLabel = manifest.period.kind === 'full_history'
+    ? 'السجل الكامل'
+    : manifest.period.months.length === 1
+      ? manifest.period.months[0]!
+      : `${manifest.period.fromMonth} → ${manifest.period.toMonth}`;
+
+  // 1. Unexplained KPI decline → attribution (responsibility §6 hook).
+  const kpi = source('kpi');
+  if (kpi?.facts) {
+    const decline = kpi.facts.decline as number | null;
+    if (typeof decline === 'number' && decline <= -5) {
+      const criterion = firstCriterionOf(criteria, 'performance');
+      gaps.push({
+        gapKey: `kpi_unexplained_decline:${criterion?.id ?? 'subject'}:${periodLabel}`,
+        gapKind: 'kpi_unexplained_decline',
+        impact: 'HIGH',
+        criterionId: criterion?.id ?? null,
+        dimension: 'performance',
+        generationReason: `نتائج المؤشرات تراجعت خلال فترة التقييم — إسناد المسؤولية بدون تحديد العامل (أحمال/قدرات/خارجي) ينتج خطة تحسين خاطئة.`,
+        evidenceSummary: kpi.summary,
+        evidenceBasis: (kpi.facts.recordIds as string[]) ?? [],
+        question: DEFAULT_QUESTIONS.kpi_unexplained_decline,
+        answerType: 'single_choice',
+        options: ['توزيع أحمال غير متوازن', 'فجوة قدرات أو تدريب', 'عوامل خارجية موثقة', 'سبب آخر موثق', 'غير محدد'],
+      });
+    }
+    // 2. Missing KPI months inside a bounded window — disclosed absence.
+    const missing = (kpi.facts.monthsMissing as string[]) ?? [];
+    if (missing.length > 0 && manifest.period.months.length > 1) {
+      const criterion = firstCriterionOf(criteria, 'performance');
+      gaps.push({
+        gapKey: `kpi_missing_months:${criterion?.id ?? 'subject'}:${periodLabel}`,
+        gapKind: 'kpi_missing_months',
+        impact: 'MEDIUM',
+        criterionId: criterion?.id ?? null,
+        dimension: 'performance',
+        generationReason: `${String(missing.length)} شهراً داخل الفترة بلا قيم مؤشرات مخزنة — الغياب يُفصح عنه ولا يُعتبر صفراً، ويحتاج سبباً موثقاً.`,
+        evidenceSummary: kpi.summary,
+        evidenceBasis: (kpi.facts.recordIds as string[]) ?? [],
+        question: DEFAULT_QUESTIONS.kpi_missing_months,
+        answerType: 'yes_no',
+      });
+    }
+  }
+
+  // 3. Repeated quality-observation category → procedure gap (systemic).
+  const obs = source('quality_observations');
+  if (obs?.facts) {
+    const repeated = (obs.facts.repeatedCategories as Array<{ name: string; count: number }>) ?? [];
+    if (repeated.length > 0 && repeated[0]!.count >= 2) {
+      const criterion = firstCriterionOf(criteria, 'process_quality');
+      gaps.push({
+        gapKey: `missing_procedure:${criterion?.id ?? 'subject'}`,
+        gapKind: 'missing_procedure',
+        impact: 'HIGH',
+        criterionId: criterion?.id ?? null,
+        dimension: 'process_quality',
+        generationReason: `ملاحظات الجودة تتكرر في التصنيف نفسه («${repeated[0]!.name}» × ${String(repeated[0]!.count)}) — التكرار يشير إلى سبب نظامي؛ توثيق الإجراء يحول الملاحظة إلى نتيجة مؤكدة.`,
+        evidenceSummary: obs.summary,
+        evidenceBasis: (obs.facts.recordIds as string[]) ?? [],
+        question: DEFAULT_QUESTIONS.missing_procedure,
+        answerType: 'yes_no',
+      });
+    }
+  }
+
+  // 4. Closed CAPA without documented effectiveness.
+  const capa = source('capa');
+  if (capa?.facts) {
+    const missingEff = capa.facts.effectivenessMissing as number;
+    if (typeof missingEff === 'number' && missingEff >= 1) {
+      const criterion = firstCriterionOf(criteria, 'improvement_effectiveness');
+      gaps.push({
+        gapKey: `missing_corrective_evidence:${criterion?.id ?? 'subject'}:${periodLabel}`,
+        gapKind: 'missing_corrective_evidence',
+        impact: 'HIGH',
+        criterionId: criterion?.id ?? null,
+        dimension: 'improvement_effectiveness',
+        generationReason: `${String(missingEff)} حالة CAPA مقفلة بلا نتيجة فاعلية موثقة — الإقفال وحده لا يثبت أن المشكلة لم تعد.`,
+        evidenceSummary: capa.summary,
+        evidenceBasis: (capa.facts.recordIds as string[]) ?? [],
+        question: DEFAULT_QUESTIONS.missing_corrective_evidence,
+        answerType: 'evidence',
+        validation: { required: true },
+      });
+    }
+  }
+
+  // 5. Open customer complaints inside the period.
+  const complaints = source('complaints');
+  if (complaints?.facts) {
+    const open = complaints.facts.open as number;
+    if (typeof open === 'number' && open >= 1) {
+      const criterion = firstCriterionOf(criteria, 'performance');
+      gaps.push({
+        gapKey: `complaints_unresolved:${criterion?.id ?? 'subject'}:${periodLabel}`,
+        gapKind: 'complaints_unresolved',
+        impact: 'MEDIUM',
+        criterionId: criterion?.id ?? null,
+        dimension: 'performance',
+        generationReason: `${String(open)} شكوى عميل ما زالت مفتوحة خلال الفترة — وضع معالجة الأسباب يحدد أثر النتيجة على تقييم الأداء.`,
+        evidenceSummary: complaints.summary,
+        evidenceBasis: (complaints.facts.recordIds as string[]) ?? [],
+        question: DEFAULT_QUESTIONS.complaints_unresolved,
+        answerType: 'single_choice',
+        options: ['تمت معالجة الأسباب الجذرية', 'قيد المعالجة', 'لم تُعالج بعد'],
+      });
+    }
+  }
+
+  // 6. Attendance pattern needing documented justification.
+  const att = source('attendance_results');
+  if (att?.facts) {
+    const late = att.facts.totalLateDays as number;
+    const absent = att.facts.totalAbsentDays as number;
+    if (typeof late === 'number' && typeof absent === 'number' && late + absent >= 3) {
+      const criterion = firstCriterionOf(criteria, 'performance');
+      gaps.push({
+        gapKey: `attendance_pattern:${criterion?.id ?? 'subject'}:${periodLabel}`,
+        gapKind: 'attendance_pattern',
+        impact: 'MEDIUM',
+        criterionId: criterion?.id ?? null,
+        dimension: 'performance',
+        generationReason: `نمط الحضور داخل الفترة (تأخير ${String(late)} يوم، غياب ${String(absent)} يوم) يستدعي التحقق من المبررات الموثقة قبل أي إسناد للنتيجة.`,
+        evidenceSummary: att.summary,
+        evidenceBasis: (att.facts.recordIds as string[]) ?? [],
+        question: DEFAULT_QUESTIONS.attendance_pattern,
+        answerType: 'yes_no',
+      });
+    }
+  }
+
+  return gaps;
+}
+
+// ── Answer → follow-up gaps (adaptive flow, §6.3 / §5.E) ───────
+
+/** Deterministic follow-ups: an answer can CREATE new targeted gaps (§5.E). */
 export function followUpGaps(answered: ClarificationQuestion): GapSpec[] {
   const out: GapSpec[] = [];
+  const push = (spec: Omit<GapSpec, 'gapKey'> & { index: number }) => {
+    const { index, ...rest } = spec;
+    out.push({ gapKey: `${answered.id}-fu-${index}`, ...rest });
+  };
   if (answered.gapKind === 'missing_job_description' && answered.answer === 'no') {
-    out.push({
-      gapKey: `missing_scope_definition:${answered.id}`,
+    push({
+      index: 1,
       gapKind: 'missing_scope_definition',
       impact: 'MEDIUM',
       criterionId: answered.criterionId,
@@ -204,8 +382,8 @@ export function followUpGaps(answered: ClarificationQuestion): GapSpec[] {
     });
   }
   if (answered.gapKind === 'missing_procedure' && answered.answer === 'no') {
-    out.push({
-      gapKey: `missing_scope_definition:${answered.id}`,
+    push({
+      index: 1,
       gapKind: 'missing_scope_definition',
       impact: 'HIGH',
       criterionId: answered.criterionId,
@@ -214,6 +392,86 @@ export function followUpGaps(answered: ClarificationQuestion): GapSpec[] {
       question: 'هل هناك خطة معتمدة لتوثيق الإجراء وتعميمه؟',
       answerType: 'single_choice',
       options: ['نعم — مجدولة', 'لا — غير مجدولة'],
+    });
+  }
+  // §5.E — conditional families off the KPI-decline attribution answer.
+  if (answered.gapKind === 'kpi_unexplained_decline' && answered.answer === 'فجوة قدرات أو تدريب') {
+    push({
+      index: 1,
+      gapKind: 'custom',
+      impact: 'MEDIUM',
+      criterionId: answered.criterionId,
+      dimension: answered.dimension,
+      generationReason: 'اتباعاً لإجابتك (فجوة قدرات أو تدريب) — نتحقق إن سبق تقديم التدريب قبل إسناد السبب للفرد.',
+      question: 'هل سبق تقديم تدريب على المهارات المرتبطة بهذه المؤشرات؟',
+      answerType: 'yes_no',
+    });
+    push({
+      index: 2,
+      gapKind: 'custom',
+      impact: 'MEDIUM',
+      criterionId: answered.criterionId,
+      dimension: answered.dimension,
+      generationReason: 'اتباعاً لإجابتك — توثيق الاحتياج التدريبي يحول النتيجة إلى خطة تطوير قابلة للتنفيذ.',
+      question: 'هل يوجد توثيق معتمد للاحتياج التدريبي المطلوب؟',
+      answerType: 'yes_no',
+    });
+    push({
+      index: 3,
+      gapKind: 'custom',
+      impact: 'LOW',
+      criterionId: answered.criterionId,
+      dimension: answered.dimension,
+      generationReason: 'اتباعاً لإجابتك — أثر التدريب السابق يحدد إن كانت المشكلة في التدريب أو في غيره.',
+      question: 'هل تحسنت النتائج بعد أي تدريب سابق؟',
+      answerType: 'yes_no',
+    });
+  }
+  if (answered.gapKind === 'kpi_unexplained_decline' && answered.answer === 'توزيع أحمال غير متوازن') {
+    push({
+      index: 1,
+      gapKind: 'custom',
+      impact: 'MEDIUM',
+      criterionId: answered.criterionId,
+      dimension: answered.dimension,
+      generationReason: 'اتباعاً لإجابتك (توزيع أحمال غير متوازن) — وصف التوزيع الفعلي مطلوب لفهم أثره على النتائج.',
+      question: 'كيف كان توزيع الأحمال/العملاء خلال الفترة؟ (وصف موجز)',
+      answerType: 'short_text',
+      validation: { minLength: 5, maxLength: 300 },
+    });
+    push({
+      index: 2,
+      gapKind: 'custom',
+      impact: 'MEDIUM',
+      criterionId: answered.criterionId,
+      dimension: answered.dimension,
+      generationReason: 'اتباعاً لإجابتك — إبلاغ الإدارة يحدد مسؤولية المعالجة (إدارية أو تنظيمية).',
+      question: 'هل تم إبلاغ المدير المباشر بهذا التوزيع خلال الفترة؟',
+      answerType: 'yes_no',
+    });
+  }
+  if (answered.gapKind === 'kpi_unexplained_decline' && answered.answer === 'عوامل خارجية موثقة') {
+    push({
+      index: 1,
+      gapKind: 'custom',
+      impact: 'MEDIUM',
+      criterionId: answered.criterionId,
+      dimension: answered.dimension,
+      generationReason: 'اتباعاً لإجابتك (عوامل خارجية) — تحديد العامل وفترته يحمي من نسبة تراجع غير مسؤول عنه.',
+      question: 'ما العامل الخارجي المؤثر وما الفترة التي تأثرت منه تحديداً؟',
+      answerType: 'short_text',
+      validation: { minLength: 5, maxLength: 300 },
+    });
+    push({
+      index: 2,
+      gapKind: 'custom',
+      impact: 'MEDIUM',
+      criterionId: answered.criterionId,
+      dimension: answered.dimension,
+      generationReason: 'اتباعاً لإجابتك — الدليل الموثق يحول التعليل من رأي إلى حقيقة قابلة للتحقق.',
+      question: 'هل يوجد دليل موثق على هذا العامل الخارجي؟',
+      answerType: 'evidence',
+      validation: { required: true },
     });
   }
   return out;
@@ -238,10 +496,17 @@ export function selectQuestionsForWave(
 ): GapSpec[] {
   const askedKeys = new Set(existing.map((q) => q.gapKey));
   const openCount = existing.filter((q) => q.status === 'PENDING').length;
+  const totalAsked = existing.length;
   const fresh = gaps
     .filter((g) => !askedKeys.has(g.gapKey))
     .sort((a, b) => IMPACT_RANK[a.impact] - IMPACT_RANK[b.impact]);
-  const budget = Math.max(0, MAX_ACTIVE_QUESTIONS - openCount);
+  // Two budgets: per-wave open-question usability cap, and the
+  // anti-runaway total cap (§5 — waves continue while material gaps
+  // remain; neither cap converts missing info into a negative answer).
+  const budget = Math.min(
+    Math.max(0, MAX_ACTIVE_QUESTIONS - openCount),
+    Math.max(0, MAX_TOTAL_QUESTIONS - totalAsked),
+  );
   return fresh.slice(0, budget);
 }
 

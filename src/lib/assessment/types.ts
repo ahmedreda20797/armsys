@@ -136,6 +136,118 @@ export interface AssessmentScopeRef {
   label: string;
 }
 
+// ── Assessment period (§3 — temporal intelligence) ─────────────
+//  Resolved by the PURE engine in ./period — persisted ON the
+//  assessment so historical runs keep the exact window they were
+//  built from. Legacy assessments without `period` normalize to a
+//  single-month period from their periodLabel (never rewritten).
+
+export type { AssessmentPeriod, AssessmentPeriodKind } from './period';
+export type { PeriodClassification } from './period';
+
+// ── Evidence Collection Layer (§4 — source manifest) ────────────
+//  Every collected source carries a TRANSPARENT status. A failed
+//  collection is never an empty dataset; missing data is never zero.
+
+export type EvidenceSourceStatus =
+  | 'LOADED_WITH_DATA'      // records found (in-period counts disclosed)
+  | 'LOADED_NO_DATA'        // source read fine; subject has zero records
+  | 'NOT_AVAILABLE'         // no such data exists in QNALYS (honest absence)
+  | 'INSUFFICIENT_DATA'     // some data, but too little for the dimension
+  | 'ACCESS_DENIED'         // caller is not authorized for this source
+  | 'COLLECTION_FAILED'     // the read itself failed — never an empty set
+  | 'NOT_APPLICABLE';       // source does not apply to this subject/level
+
+export type EvidenceSourceClassification = 'PERIOD_BOUND' | 'CONTEXTUAL';
+
+/** Source-specific derived facts consumed by gap detection (§5.A). */
+export interface EvidenceFacts {
+  /** record ids backing the facts (traceability; capped). */
+  recordIds: string[];
+  /** source-specific payload — see evidence.ts collectors. */
+  [key: string]: unknown;
+}
+
+export interface EvidenceSourceManifest {
+  key: string;
+  label: string;
+  sourcePath: string;
+  classification: EvidenceSourceClassification;
+  status: EvidenceSourceStatus;
+  /** records linked to the subject across ALL history. */
+  recordCount: number;
+  /** records attributed INSIDE the selected period. */
+  inPeriodCount: number;
+  /** linked records that exist but fall OUTSIDE the period. */
+  outsidePeriodCount: number;
+  /** latest in-period event date (freshness). */
+  latestAt: string | null;
+  applicableDimensions: AssessmentDimension[];
+  /** Arabic summary of what was found (rendered verbatim). */
+  summary: string;
+  /** Arabic freshness note (in-period latest vs window). */
+  freshnessNote: string | null;
+  /** collection error message when status === 'COLLECTION_FAILED'. */
+  error: string | null;
+  /** documented exclusion reason when status === 'NOT_APPLICABLE'. */
+  exclusionReason: string | null;
+  /** derived, deterministic facts for gap detection. */
+  facts: EvidenceFacts | null;
+}
+
+export interface PreliminaryFinding {
+  key: string;
+  dimension: AssessmentDimension;
+  kind: FindingKind;
+  severity: FindingSeverity;
+  /** Arabic observation text (deterministic, from the facts only). */
+  text: string;
+  /** evidence basis: source keys + record ids (capped). */
+  basisSources: string[];
+  basisRecordIds: string[];
+  /** ALWAYS true — preliminary findings are never validated conclusions. */
+  preliminary: true;
+}
+
+export interface EvidenceManifestCoverage {
+  loadedWithData: number;
+  loadedNoData: number;
+  notAvailable: number;
+  insufficient: number;
+  accessDenied: number;
+  collectionFailed: number;
+  notApplicable: number;
+}
+
+/** Historical org attribution (§3 — historical accuracy). */
+export interface HistoricalAttribution {
+  /** months whose closed snapshot carried the subject's org snapshot. */
+  monthsResolved: string[];
+  /** distinct department names observed WITHIN the period window. */
+  departmentsInPeriod: string[];
+  /** true when only the CURRENT org assignment is known. */
+  currentOnly: boolean;
+  /** Arabic note (rendered verbatim; discloses uncertainty). */
+  note: string;
+}
+
+export interface EvidenceManifest {
+  level: AssessmentLevel;
+  refId: string | null;
+  period: import('./period').AssessmentPeriod;
+  subject: AssessmentSubjectSnapshot | null;
+  /** subtree employee ids covered by the subject (employee → [id]). */
+  employeeIds: string[];
+  sources: EvidenceSourceManifest[];
+  coverage: EvidenceManifestCoverage;
+  historicalAttribution: HistoricalAttribution;
+  /** deterministic preliminary observations (§8 step 5) — display only. */
+  preliminaryFindings: PreliminaryFinding[];
+  /** which clarification probes the records already answer (no re-asking). */
+  answeredByRecords: { hasApprovedTarget?: boolean; hasJobDescription?: boolean; hasProcedure?: boolean };
+  collectedAt: string;
+}
+
 /**
  * Canonical subject identity + organizational context snapshot (§3):
  * subjects are selected from REAL QNALYS records by canonical id, and
@@ -231,6 +343,8 @@ export interface CorporateAssessment {
   /** purpose of this assessment round (selection/planning/promotion/audit/…) */
   purpose?: string | null;
   periodLabel: string;
+  /** §3 — the explicit, persisted assessment period (resolved by ./period). */
+  period?: import('./period').AssessmentPeriod | null;
   ownerId: string;
   status: 'draft' | 'in_review' | 'approved';
   completeness: AssessmentCompleteness;
@@ -313,6 +427,10 @@ export type GapKind =
   | 'compliance_evidence_gap'
   | 'manager_confirmation'
   | 'missing_scope_definition'
+  | 'kpi_unexplained_decline'
+  | 'kpi_missing_months'
+  | 'complaints_unresolved'
+  | 'attendance_pattern'
   | 'custom';
 
 export interface ClarificationQuestion {
@@ -327,6 +445,10 @@ export interface ClarificationQuestion {
   dimension: AssessmentDimension | null;
   /** why this question exists — shown verbatim to the user (§6.8) */
   generationReason: string;
+  /** Arabic summary of the triggering evidence (shown under the reason). */
+  evidenceSummary?: string | null;
+  /** source record ids the gap rests on (traceability §5.A, capped). */
+  evidenceBasis?: string[];
   question: string;
   answerType:
     | 'yes_no' | 'single_choice' | 'multi_choice' | 'numeric' | 'percentage'
@@ -354,6 +476,32 @@ export interface ClarificationQuestion {
   updatedAt: string;
   /** lifecycle trail (generation, voiding, re-assignment) — never deleted */
   history: Array<{ at: string; actorId: string; field: string; from: string | null; to: string | null; note?: string }>;
+}
+
+// ── Responsibility & causality classification (§6) ─────────────
+//  ADISORY, evidence-based attribution — negative results are never
+//  automatically attributed to the employee. Classification is derived
+//  deterministically from attribution answers + collected facts and is
+//  ALWAYS labeled as requiring human validation.
+
+export type ResponsibilityClassification =
+  | 'EMPLOYEE_RELATED'
+  | 'DIRECT_MANAGER_RELATED'
+  | 'DEPARTMENT_RELATED'
+  | 'PROCESS_RELATED'
+  | 'ORGANIZATION_RELATED'
+  | 'EXTERNAL_FACTOR'
+  | 'UNDETERMINED';
+
+export interface ResponsibilityAssessment {
+  classification: ResponsibilityClassification;
+  /** Arabic rationale citing the answers/facts it rests on. */
+  rationale: string;
+  /** question ids / record ids backing the classification. */
+  basisRefs: string[];
+  /** always advisory — a human confirms before any HR use. */
+  source: 'clarification_engine';
+  requiresValidation: true;
 }
 
 // ── Root cause analysis (§8) ───────────────────────────────────

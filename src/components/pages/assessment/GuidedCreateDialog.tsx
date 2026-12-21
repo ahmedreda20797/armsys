@@ -31,13 +31,30 @@ import type {
   AssessmentDataPack, AssessmentFramework, AssessmentLevel, CorporateAssessment,
 } from '@/lib/assessment/types';
 import type { SubjectOption } from '@/lib/assessment/subjects';
-import { DATA_ITEM_STATUS_AR, EMPLOYMENT_STATUS_AR, LEVEL_LABELS_AR } from './labels';
+import type { EvidenceManifest, PreliminaryFinding } from '@/lib/assessment/types';
+import {
+  DATA_ITEM_STATUS_AR, EMPLOYMENT_STATUS_AR, EVIDENCE_STATUS_AR, LEVEL_LABELS_AR, PERIOD_KIND_AR,
+  PRELIMINARY_NOTE_AR,
+} from './labels';
 
 interface GuidedCreateDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreated: (assessment: CorporateAssessment) => void;
 }
+
+const PERIOD_KIND_OPTIONS = [
+  'month', 'previous_month', 'last_3_months', 'last_6_months', 'last_12_months', 'custom_range', 'full_history',
+] as const;
+type PeriodKindOption = (typeof PERIOD_KIND_OPTIONS)[number];
+
+/** The preview payload = the legacy data pack + the §4 manifest (Phase 3D). */
+type PreviewPayload = AssessmentDataPack & {
+  manifest?: EvidenceManifest;
+  preliminaryFindings?: PreliminaryFinding[];
+  coverageSummary?: string;
+  historicalAttribution?: { note: string; currentOnly?: boolean };
+};
 
 const LEVEL_OPTIONS: Array<{ value: AssessmentLevel; label: string; icon: typeof User }> = [
   { value: 'employee', label: LEVEL_LABELS_AR.employee, icon: User },
@@ -57,7 +74,11 @@ export function GuidedCreateDialog({ open, onOpenChange, onCreated }: GuidedCrea
   const [selectedSubject, setSelectedSubject] = useState<SubjectOption | null>(null);
 
   const [frameworkId, setFrameworkId] = useState('');
+  // §3 — explicit period selection (default = current month, editable).
+  const [periodKind, setPeriodKind] = useState<PeriodKindOption>('month');
   const [periodLabel, setPeriodLabel] = useState(() => new Date().toISOString().slice(0, 7));
+  const [customFrom, setCustomFrom] = useState(() => new Date().toISOString().slice(0, 7));
+  const [customTo, setCustomTo] = useState(() => new Date().toISOString().slice(0, 7));
   const [purpose, setPurpose] = useState('تقييم دوري وتحسين مستمر');
   const [title, setTitle] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -104,19 +125,36 @@ export function GuidedCreateDialog({ open, onOpenChange, onCreated }: GuidedCrea
     if (preferred && preferred.id !== frameworkId) setFrameworkId(preferred.id);
   }
 
+  // §3 — the effective period for preview + creation.
+  const periodForRequest = periodKind === 'custom_range'
+    ? { kind: periodKind, fromMonth: customFrom, toMonth: customTo }
+    : periodKind === 'month'
+      ? { kind: periodKind, fromMonth: periodLabel }
+      : { kind: periodKind };
+  const periodInvalid = periodKind === 'custom_range'
+    && (!/^\d{4}-\d{2}$/.test(customFrom) || !/^\d{4}-\d{2}$/.test(customTo) || customTo < customFrom);
+
   // Step 3: automatic data preview from canonical QNALYS modules.
   const refId = level === 'organization' ? null : selectedSubject?.refId ?? null;
   const previewQuery = useQuery({
-    queryKey: ['assessment', 'data-preview', level, refId, periodLabel],
-    queryFn: () => apiFetch<AssessmentDataPack>(
-      `/api/assessment/data-preview?level=${level}&periodLabel=${encodeURIComponent(periodLabel)}${refId ? `&refId=${encodeURIComponent(refId)}` : ''}`,
-    ),
-    enabled: open && step === 3 && (!needsEntity || !!refId),
+    queryKey: ['assessment', 'data-preview', level, refId, periodKind, periodKind === 'custom_range' ? `${customFrom}..${customTo}` : periodLabel],
+    queryFn: () => {
+      const params = new URLSearchParams({ level });
+      if (refId) params.set('refId', refId);
+      params.set('kind', periodKind);
+      if (periodKind === 'month') params.set('fromMonth', periodLabel);
+      if (periodKind === 'custom_range') { params.set('fromMonth', customFrom); params.set('toMonth', customTo); }
+      return apiFetch<PreviewPayload>(
+        `/api/assessment/data-preview?${params.toString()}`,
+      );
+    },
+    enabled: open && step === 3 && (!needsEntity || !!refId) && !periodInvalid,
     staleTime: 10_000,
   });
 
   const canNextStep1 = !needsEntity || !!selectedSubject;
-  const canNextStep2 = !!frameworkId && title.trim().length >= 3 && /^\d{4}-\d{2}$/.test(periodLabel);
+  const canNextStep2 = !!frameworkId && title.trim().length >= 3
+    && (periodKind === 'full_history' || (periodKind !== 'custom_range' && /^\d{4}-\d{2}$/.test(periodLabel)) || (periodKind === 'custom_range' && !periodInvalid));
 
   const handleCreate = async () => {
     setSubmitting(true);
@@ -131,7 +169,8 @@ export function GuidedCreateDialog({ open, onOpenChange, onCreated }: GuidedCrea
           subjectRefId: refId,
           scopeRefId: refId,
           scopeLabel: level === 'organization' ? 'المنظمة ككل' : selectedSubject?.name ?? '',
-          periodLabel,
+          periodLabel: periodKind === 'month' ? periodLabel : undefined,
+          period: periodForRequest,
           purpose: purpose.trim() || null,
         }),
       });
@@ -151,8 +190,8 @@ export function GuidedCreateDialog({ open, onOpenChange, onCreated }: GuidedCrea
           <DialogTitle className="text-base"><T>إنشاء تقييم جديد</T></DialogTitle>
           <DialogDescription className="text-slate-400 text-xs">
             {step === 1 && <T>الخطوة 1 من 3 — اختر نوع وموضوع التقييم من سجلات النظام</T>}
-            {step === 2 && <T>الخطوة 2 من 3 — حدد الإطار والفترة والغرض من التقييم</T>}
-            {step === 3 && <T>الخطوة 3 من 3 — مراجعة البيانات المتاحة تلقائياً قبل البدء</T>}
+            {step === 2 && <T>الخطوة 2 من 3 — حدد الإطار وفترة التقييم والغرض</T>}
+            {step === 3 && <T>الخطوة 3 من 3 — مراجعة البيانات المتاحة تلقائياً وتغطيتها قبل البدء</T>}
           </DialogDescription>
         </DialogHeader>
 
@@ -344,7 +383,25 @@ export function GuidedCreateDialog({ open, onOpenChange, onCreated }: GuidedCrea
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-[11px] text-slate-400"><T>فترة التقييم (شهر / سنة)</T></label>
+                  <label className="text-[11px] text-slate-400"><T>فترة التقييم</T></label>
+                  {/* §3 — explicit period selector: current month is the default and stays editable */}
+                  <Select value={periodKind} onValueChange={(v) => setPeriodKind(v as PeriodKindOption)}>
+                    <SelectTrigger className="bg-slate-950/50 border-slate-700/60 text-slate-100 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {PERIOD_KIND_OPTIONS.map((k) => (
+                        <SelectItem key={k} value={k}>{PERIOD_KIND_AR[k] ?? k}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              {/* Month pickers for the kinds that need them (editable, never hidden) */}
+              {periodKind === 'month' && (
+                <div className="space-y-1">
+                  <label className="text-[11px] text-slate-400"><T>شهر التقييم (شهر / سنة)</T></label>
                   <Input
                     type="month"
                     value={periodLabel}
@@ -352,7 +409,34 @@ export function GuidedCreateDialog({ open, onOpenChange, onCreated }: GuidedCrea
                     className="bg-slate-950/50 border-slate-700/60 text-slate-100 text-xs"
                   />
                 </div>
-              </div>
+              )}
+              {periodKind === 'custom_range' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-slate-400"><T>من شهر</T></label>
+                    <Input
+                      type="month"
+                      value={customFrom}
+                      onChange={(e) => setCustomFrom(e.target.value)}
+                      className="bg-slate-950/50 border-slate-700/60 text-slate-100 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-slate-400"><T>إلى شهر</T></label>
+                    <Input
+                      type="month"
+                      value={customTo}
+                      onChange={(e) => setCustomTo(e.target.value)}
+                      className="bg-slate-950/50 border-slate-700/60 text-slate-100 text-xs"
+                    />
+                  </div>
+                  {periodInvalid && (
+                    <p className="text-[11px] text-rose-300 sm:col-span-2">
+                      <T>حدد شهري بداية ونهاية صالحين، والنهاية بعد البداية</T>
+                    </p>
+                  )}
+                </div>
+              )}
 
               <div className="space-y-1">
                 <label className="text-[11px] text-slate-400"><T>الغرض من التقييم</T></label>
@@ -395,9 +479,16 @@ export function GuidedCreateDialog({ open, onOpenChange, onCreated }: GuidedCrea
                       {previewQuery.data.subject?.name ?? title}
                     </span>
                     <span className="text-slate-400">
-                      {[previewQuery.data.subject?.department, previewQuery.data.subject?.team, `الفترة: ${periodLabel}`].filter(Boolean).join(' · ')}
+                      {[previewQuery.data.subject?.department, previewQuery.data.subject?.team, `الفترة: ${previewQuery.data.periodLabel ?? ''}`].filter(Boolean).join(' · ')}
                     </span>
                   </div>
+
+                  {/* §4/§8 step 4 — transparent collection coverage (never a silent dataset) */}
+                  {previewQuery.data.coverageSummary && (
+                    <div className="rounded-lg border border-sky-500/25 bg-sky-500/5 px-3 py-2 text-[11px] text-sky-200">
+                      <span className="font-semibold"><T>تغطية البيانات:</T></span> {previewQuery.data.coverageSummary}
+                    </div>
+                  )}
 
                   <div className="space-y-1.5">
                     {previewQuery.data.items.map((item) => {
@@ -431,12 +522,34 @@ export function GuidedCreateDialog({ open, onOpenChange, onCreated }: GuidedCrea
                                   : 'border-slate-600/40 bg-slate-800/40 text-slate-400'
                             }`}
                           >
-                            {DATA_ITEM_STATUS_AR[item.status] ?? item.status}
+                            {item.status === 'not_applicable'
+                              ? DATA_ITEM_STATUS_AR.not_applicable
+                              : previewQuery.data.manifest?.sources.find((s) => s.key === item.key)?.status
+                                ? EVIDENCE_STATUS_AR[previewQuery.data.manifest.sources.find((s) => s.key === item.key)!.status] ?? item.status
+                                : DATA_ITEM_STATUS_AR[item.status] ?? item.status}
                           </Badge>
                         </div>
                       );
                     })}
                   </div>
+
+                  {/* §8 step 5 — preliminary findings: clearly distinguished from validated conclusions */}
+                  {(previewQuery.data.preliminaryFindings ?? []).length > 0 && (
+                    <div className="rounded-lg border border-violet-500/25 bg-violet-500/5 px-3 py-2.5 space-y-1.5">
+                      <p className="text-[11px] font-bold text-violet-200"><T>ملاحظات أولية من البيانات المجمعة</T></p>
+                      <p className="text-[10px] text-slate-400">{PRELIMINARY_NOTE_AR}</p>
+                      {(previewQuery.data.preliminaryFindings ?? []).map((p) => (
+                        <p key={p.key} className="text-[11px] text-slate-200 leading-relaxed">• {p.text}</p>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* §3 — historical attribution honesty (org context as it was, or the disclosed gap) */}
+                  {previewQuery.data.historicalAttribution && !previewQuery.data.historicalAttribution.currentOnly && (
+                    <p className="text-[10px] text-slate-400 leading-relaxed">
+                      <T>السياق التنظيمي خلال الفترة:</T> {previewQuery.data.historicalAttribution.note}
+                    </p>
+                  )}
                 </>
               )}
             </div>

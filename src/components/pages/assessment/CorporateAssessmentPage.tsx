@@ -47,15 +47,16 @@ import type {
   AssessmentCriterionResult, AssessmentDashboard, AssessmentDimension,
   AssessmentFinding, AssessmentFramework, ClarificationQuestion,
   CorporateAssessment, EffectivenessDataCheck, FrameworkCriterion,
-  ImprovementAction, PlanCadence,
+  ImprovementAction, PlanCadence, PreliminaryFinding, ResponsibilityAssessment,
 } from '@/lib/assessment/types';
 import { GuidedCreateDialog } from './GuidedCreateDialog';
 import { GuidedRcaPanel } from './GuidedRcaPanel';
 import {
   ACTION_STATUS_AR, COMPLETENESS_AR, CONFIDENCE_BAND_AR, DATA_STATE_AR,
   DATA_STATE_SHORT_AR, DIM_LABELS_AR, EFFECTIVENESS_AR, EMPLOYMENT_STATUS_AR,
-  FINDING_KIND_AR, FINDING_VERIFICATION_AR, IMPACT_AR, LEVEL_LABELS_AR,
-  MATURITY_AR, MATURITY_BAND_LABELS_AR, QUESTION_STATUS_AR, RUN_STATUS_AR, SEVERITY_AR,
+  EVIDENCE_STATUS_AR, FINDING_KIND_AR, FINDING_VERIFICATION_AR, IMPACT_AR, LEVEL_LABELS_AR,
+  MATURITY_AR, MATURITY_BAND_LABELS_AR, PERIOD_KIND_AR, PRELIMINARY_NOTE_AR, QUESTION_STATUS_AR,
+  RESPONSIBILITY_AR, RUN_STATUS_AR, SEVERITY_AR,
 } from './labels';
 
 type Section = 'dashboard' | 'assessments' | 'clarifications' | 'plans' | 'rca' | 'frameworks';
@@ -101,6 +102,22 @@ interface Bundle {
   findings: AssessmentFinding[];
   questions: ClarificationQuestion[];
   actions: ImprovementAction[];
+  /** §6 — advisory responsibility attribution (Phase 3D). */
+  responsibility?: ResponsibilityAssessment | null;
+  /** §10 — compatible previous-assessment comparison (Phase 3D). */
+  comparison?: {
+    previousAssessmentId: string; previousTitle: string; previousPeriodLabel: string;
+    note: { kind: string; text: string } | null;
+  } | null;
+}
+
+/** Arabic label of the persisted period (window → human phrase). */
+function periodLabelAr(a: CorporateAssessment): string {
+  const p = a.period;
+  if (!p || p.kind === 'full_history') return 'السجل الكامل';
+  if (p.kind === 'custom_range' && p.months.length > 1) return `${p.fromMonth} ← ${p.toMonth}`;
+  if (p.months.length > 1) return `${PERIOD_KIND_AR[p.kind] ?? p.kind} (${p.fromMonth} ← ${p.toMonth})`;
+  return p.label;
 }
 
 export default function CorporateAssessmentPage() {
@@ -573,8 +590,8 @@ function AssessmentWorkspace({ assessmentId, onBack, onAnalyzeFinding, ...perms 
                 {a.subjectSnapshot?.employmentStatus && (
                   <span>· {EMPLOYMENT_STATUS_AR[a.subjectSnapshot.employmentStatus] ?? a.subjectSnapshot.employmentStatus}</span>
                 )}
-                <span>· الفترة: {a.periodLabel}</span>
-                {a.purpose && <span>· الغرض: {a.purpose}</span>}
+                <span>· <T>الفترة</T>: {periodLabelAr(a)}</span>
+                {a.purpose && <span>· <T>الغرض</T>: {a.purpose}</span>}
               </div>
             </div>
 
@@ -597,6 +614,28 @@ function AssessmentWorkspace({ assessmentId, onBack, onAnalyzeFinding, ...perms 
               </Button>
             </div>
           </div>
+
+          {/* §6 — advisory responsibility attribution (never an HR decision) */}
+          {data.responsibility && (
+            <div className="rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-amber-100 space-y-0.5">
+              <p className="font-semibold">
+                <T>تصنيف استرشادي للمسؤولية</T>: {RESPONSIBILITY_AR[data.responsibility.classification] ?? data.responsibility.classification}
+              </p>
+              <p className="text-[11px] text-amber-200/80 leading-relaxed">{data.responsibility.rationale}</p>
+            </div>
+          )}
+
+          {/* §10 — comparison with the previous compatible assessment */}
+          {data.comparison && (
+            <div className="rounded-lg border border-slate-700/50 bg-slate-900/40 px-3 py-2 text-xs text-slate-300 space-y-0.5">
+              <p className="font-semibold text-slate-200">
+                <T>مقارنة بالتقييم السابق</T>: «{data.comparison.previousTitle}» ({data.comparison.previousPeriodLabel})
+              </p>
+              <p className="text-[11px] text-slate-400 leading-relaxed" dir="auto">
+                {data.comparison.note?.text ?? <T>لا يوجد تغير دال بين التقييمين على مستوى الأبعاد</T>}
+              </p>
+            </div>
+          )}
 
           {/* Guided workflow steps (§5.1) */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
@@ -635,14 +674,17 @@ function AssessmentWorkspace({ assessmentId, onBack, onAnalyzeFinding, ...perms 
 
       {/* Step 2: Dimension-by-Dimension Evaluation */}
       {step === 'evaluate' && (
-        <EvaluateStep
-          assessment={a}
-          framework={framework}
-          results={results}
-          perms={perms}
-          busy={act.busy}
-          onOp={op}
-        />
+        <div className="space-y-4">
+          <EvaluateStep
+            assessment={a}
+            framework={framework}
+            results={results}
+            perms={perms}
+            busy={act.busy}
+            onOp={op}
+          />
+          <AiAdvisoryPanel assessmentId={assessmentId} />
+        </div>
       )}
 
       {/* Step 3: Findings + Finding-linked RCA */}
@@ -678,20 +720,139 @@ function AssessmentWorkspace({ assessmentId, onBack, onAnalyzeFinding, ...perms 
   );
 }
 
-// ── Step 1 sub-component: Data completeness & limitations ──
+// ── §9 — Advisory reading (AI gateway when configured; deterministic drafts always) ──
+
+type AdvisoryDraft = { kind: string; text: string; requiresValidation: boolean };
+type AdvisoryResponse = {
+  status: string;
+  message?: string | null;
+  result?: { assessmentSummary: string; dimensionNotes: string[]; investigationItems: string[]; limitations: string[]; provider: string; model: string };
+  advisory: { source: 'ai_advisory' | 'clarification_engine'; drafts: AdvisoryDraft[] };
+};
+
+function AiAdvisoryPanel({ assessmentId }: { assessmentId: string }) {
+  const [data, setData] = useState<AdvisoryResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = async () => {
+    setLoading(true); setError(null);
+    try {
+      const res = await apiFetch<AdvisoryResponse>('/api/assessment/ai-advisory', {
+        method: 'POST', body: JSON.stringify({ assessmentId }),
+      });
+      setData(res);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <Card className="border-slate-700/40 bg-slate-800/30">
+      <CardContent className="p-3.5 space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <p className="text-sm font-bold text-slate-100"><T>قراءة تحليلية استرشادية</T></p>
+            <p className="text-[11px] text-slate-400"><T>تفسير للأدلة والنتائج — ليس قراراً ولا حكماً، ويحتاج مراجعة بشرية دائماً</T></p>
+          </div>
+          <Button size="sm" variant="outline" className="h-8 text-xs border-violet-500/40 text-violet-200" disabled={loading} onClick={() => void load()}>
+            {loading ? <Loader2 className="size-3.5 animate-spin ml-1" /> : <Sparkles className="size-3.5 ml-1" />}
+            <T>توليد القراءة التحليلية</T>
+          </Button>
+        </div>
+        <ActionError error={error} />
+
+        {data && (
+          <div className="space-y-2.5">
+            {/* AI output is ALWAYS labeled and separated from verified facts */}
+            {data.status === 'OK' && data.result && (
+              <div className="rounded-lg border border-violet-500/30 bg-violet-500/5 px-3 py-2.5 space-y-1.5">
+                <p className="text-[10px] font-semibold text-violet-300">
+                  <T>اقتراح آلي (غير تحقق منه)</T> · {data.result.provider}
+                </p>
+                <p className="text-xs text-slate-200 leading-relaxed">{data.result.assessmentSummary}</p>
+                {data.result.dimensionNotes.length > 0 && (
+                  <div className="space-y-0.5">
+                    {data.result.dimensionNotes.map((n, i) => <p key={i} className="text-[11px] text-slate-300">• {n}</p>)}
+                  </div>
+                )}
+                {data.result.investigationItems.length > 0 && (
+                  <div className="space-y-0.5">
+                    <p className="text-[10px] font-semibold text-amber-300"><T>بنود تحتاج تحققاً</T></p>
+                    {data.result.investigationItems.map((n, i) => <p key={i} className="text-[11px] text-slate-300">• {n}</p>)}
+                  </div>
+                )}
+                {data.result.limitations.length > 0 && (
+                  <p className="text-[10px] text-slate-500"><T>قيود:</T> {data.result.limitations.join(' · ')}</p>
+                )}
+              </div>
+            )}
+            {data.status !== 'OK' && data.message && (
+              <p className="text-[11px] text-slate-400">{data.message}</p>
+            )}
+
+            {/* Deterministic engine drafts — the always-available fallback/basis */}
+            <div className="rounded-lg border border-slate-700/50 bg-slate-900/40 px-3 py-2.5 space-y-1.5">
+              <p className="text-[10px] font-semibold text-sky-300"><T>ملاحظات محرك التقييم (حتمية — من الأدلة الموثقة)</T></p>
+              {data.advisory.drafts.length === 0 && (
+                <p className="text-[11px] text-slate-400"><T>لا توجد ملاحظات إضافية من المحرك لهذا التقييم حالياً</T></p>
+              )}
+              {data.advisory.drafts.map((d, i) => (
+                <p key={i} className="text-[11px] text-slate-300 leading-relaxed" dir="auto">• {d.text}</p>
+              ))}
+            </div>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+// ── Step 1 sub-component: Data coverage, limitations & preliminary findings ──
+
+type PreviewPayload = {
+  items: Array<{ key: string; label: string; status: string; summary?: string; link?: { page: string; query?: string } | null }>;
+  manifest?: { sources: Array<{ key: string; status: string; freshnessNote?: string | null; error?: string | null; exclusionReason?: string | null }> };
+  coverageSummary?: string;
+  preliminaryFindings?: PreliminaryFinding[];
+  historicalAttribution?: { note: string; currentOnly?: boolean };
+};
 
 function DataOverviewCard({ assessment }: { assessment: CorporateAssessment }) {
   const navigate = useAppStore((s) => s.navigateTo);
   const { canViewPage } = usePermissions();
+  // The assessment's PERSISTED period drives collection (legacy runs
+  // normalize to their single stored month — never reinterpreted).
+  const period = assessment.period;
   const previewQuery = useQuery({
-    queryKey: ['assessment', 'data-preview', assessment.level, assessment.scope?.refId ?? null, assessment.periodLabel],
-    queryFn: () => apiFetch<{ items: Array<{ key: string; label: string; status: string; summary?: string; link?: { page: string; query?: string } | null }> }>(
-      `/api/assessment/data-preview?level=${assessment.level}&periodLabel=${encodeURIComponent(assessment.periodLabel)}${assessment.scope?.refId ? `&refId=${encodeURIComponent(assessment.scope.refId)}` : ''}`,
-    ),
+    queryKey: ['assessment', 'data-preview', assessment.level, assessment.scope?.refId ?? null, period?.kind ?? 'month', period?.fromMonth ?? '', period?.toMonth ?? assessment.periodLabel],
+    queryFn: () => {
+      // Replay the PERSISTED window exactly: every bounded kind
+      // (month / previous_month / last_N / custom) is reproduced as an
+      // explicit from..to range, so the workspace can never drift from
+      // the window the assessment was created with.
+      const params = new URLSearchParams({ level: assessment.level });
+      if (assessment.scope?.refId) params.set('refId', assessment.scope.refId);
+      if (period && period.kind !== 'full_history' && period.fromMonth && period.toMonth) {
+        params.set('kind', 'custom_range');
+        params.set('fromMonth', period.fromMonth);
+        params.set('toMonth', period.toMonth);
+      } else if (period?.kind === 'full_history') {
+        params.set('kind', 'full_history');
+      } else {
+        params.set('kind', 'month');
+        params.set('fromMonth', assessment.periodLabel);
+      }
+      return apiFetch<PreviewPayload>(`/api/assessment/data-preview?${params.toString()}`);
+    },
     staleTime: 30_000,
   });
 
-  const items = previewQuery.data?.items ?? [];
+  const data = previewQuery.data;
+  const items = data?.items ?? [];
+  const sourcesByKey = new Map((data?.manifest?.sources ?? []).map((s) => [s.key, s]));
   // employee360 is an overlay destination handled by navigateTo itself.
   const openLink = (link: { page: string; query?: string }) => navigate(link.page, link.query || undefined);
 
@@ -699,7 +860,7 @@ function DataOverviewCard({ assessment }: { assessment: CorporateAssessment }) {
     <Card className="border-slate-700/40 bg-slate-800/30">
       <CardContent className="p-3.5 space-y-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <p className="text-sm font-bold text-slate-100"><T>البيانات المتاحة من النظام</T></p>
+          <p className="text-sm font-bold text-slate-100"><T>البيانات المتاحة من النظام</T> <span className="text-slate-500 font-normal">({periodLabelAr(assessment)})</span></p>
           {assessment.confidence && (
             <Badge variant="outline" className="border-sky-500/30 bg-sky-500/10 text-sky-200 text-[11px]">
               <T>موثوقية البيانات:</T> {CONFIDENCE_BAND_AR[assessment.confidence.band] ?? assessment.confidence.band} ({formatInteger(assessment.confidence.score)}%)
@@ -707,29 +868,64 @@ function DataOverviewCard({ assessment }: { assessment: CorporateAssessment }) {
           )}
         </div>
 
+        {/* §8 step 4 — coverage summary in clear Arabic */}
+        {data?.coverageSummary && (
+          <div className="rounded-lg border border-sky-500/25 bg-sky-500/5 px-3 py-2 text-[11px] text-sky-200">
+            <span className="font-semibold"><T>تغطية البيانات:</T></span> {data.coverageSummary}
+          </div>
+        )}
+
         {items.length > 0 && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {items.map((it) => (
-              <div key={it.key} className="rounded-lg border border-slate-700/50 bg-slate-900/40 px-3 py-2 flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-slate-200">{it.label}</p>
-                  {it.summary && <p className="text-[11px] text-slate-400">{it.summary}</p>}
+            {items.map((it) => {
+              const src = sourcesByKey.get(it.key);
+              const tone = src?.status === 'LOADED_WITH_DATA' ? STATE_TONE.EVALUATED
+                : src?.status === 'INSUFFICIENT_DATA' ? STATE_TONE.PARTIAL
+                  : src?.status === 'ACCESS_DENIED' || src?.status === 'COLLECTION_FAILED' ? STATE_TONE.INSUFFICIENT_DATA
+                    : src?.status === 'NOT_APPLICABLE' ? STATE_TONE.NOT_APPLICABLE
+                      : STATE_TONE.NOT_MEASURABLE;
+              return (
+                <div key={it.key} className="rounded-lg border border-slate-700/50 bg-slate-900/40 px-3 py-2 flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-200">{it.label}</p>
+                    {it.summary && <p className="text-[11px] text-slate-400">{it.summary}</p>}
+                    {src?.freshnessNote && <p className="text-[10px] text-slate-500 mt-0.5">{src.freshnessNote}</p>}
+                    {src?.exclusionReason && <p className="text-[10px] text-slate-500 mt-0.5">{src.exclusionReason}</p>}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {it.link && canViewPage(it.link.page) && (
+                      <Button
+                        size="sm" variant="ghost"
+                        className="h-6 px-2 text-[11px] text-sky-300 hover:text-sky-200"
+                        onClick={() => openLink(it.link!)}
+                      >
+                        <ExternalLink className="size-3" /><T>فتح</T>
+                      </Button>
+                    )}
+                    <Badge variant="outline" className={`text-[10px] ${tone}`}>
+                      {src ? EVIDENCE_STATUS_AR[src.status] ?? src.status : (it.status === 'available' ? 'متوفرة' : it.status === 'partial' ? 'جزئية' : it.status === 'not_applicable' ? 'غير منطبقة' : 'غير متوفرة')}
+                    </Badge>
+                  </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {it.link && canViewPage(it.link.page) && (
-                    <Button
-                      size="sm" variant="ghost"
-                      className="h-6 px-2 text-[11px] text-sky-300 hover:text-sky-200"
-                      onClick={() => openLink(it.link!)}
-                    >
-                      <ExternalLink className="size-3" /><T>فتح</T>
-                    </Button>
-                  )}
-                  <Badge variant="outline" className={`text-[10px] ${it.status === 'available' ? STATE_TONE.EVALUATED : it.status === 'partial' ? STATE_TONE.PARTIAL : STATE_TONE.NOT_MEASURABLE}`}>
-                    {it.status === 'available' ? 'متوفرة' : it.status === 'partial' ? 'جزئية' : it.status === 'not_applicable' ? 'غير منطبقة' : 'غير متوفرة'}
-                  </Badge>
-                </div>
-              </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* §3 — historical org attribution (as it was, or the disclosed gap) */}
+        {data?.historicalAttribution && (
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            <T>السياق التنظيمي خلال الفترة:</T> {data.historicalAttribution.note}
+          </p>
+        )}
+
+        {/* §8 step 5 — preliminary findings, clearly NOT validated conclusions */}
+        {(data?.preliminaryFindings ?? []).length > 0 && (
+          <div className="rounded-lg border border-violet-500/25 bg-violet-500/5 px-3 py-2.5 space-y-1.5">
+            <p className="text-[11px] font-bold text-violet-200"><T>ملاحظات أولية من البيانات المجمعة</T></p>
+            <p className="text-[10px] text-slate-400">{PRELIMINARY_NOTE_AR}</p>
+            {(data?.preliminaryFindings ?? []).map((p) => (
+              <p key={p.key} className="text-[11px] text-slate-200 leading-relaxed">• {p.text}</p>
             ))}
           </div>
         )}
@@ -1238,7 +1434,13 @@ function ClarificationsSection({ assessmentId, ...perms }: Perms & { assessmentI
                 {q.dimension && <span className="text-[10px] text-slate-400">{DIM_LABELS_AR[q.dimension] ?? q.dimension}</span>}
               </div>
               <p className="text-sm font-semibold text-slate-100">{q.question}</p>
+              {/* §8 step 6 — a short, plain explanation of WHY this is asked (never prompts/ids) */}
               <p className="text-[11px] text-slate-400 leading-relaxed">{q.generationReason}</p>
+              {q.evidenceSummary && (
+                <p className="text-[11px] text-sky-300/90 leading-relaxed" dir="auto">
+                  <T>من البيانات المجمعة:</T> {q.evidenceSummary}
+                </p>
+              )}
 
               {q.status === 'PENDING' && (perms.canUpdate || perms.canApprove) && (
                 <QuestionAnswer q={q} busy={busyId === q.id} canConfirm={perms.canApprove} onAnswer={answer} />
@@ -1247,6 +1449,15 @@ function ClarificationsSection({ assessmentId, ...perms }: Perms & { assessmentI
                 <p className="text-xs text-emerald-300">
                   <T>الإجابة:</T> {q.answerLabel}{q.answeredAt ? ` · ${q.answeredAt.slice(0, 10)}` : ''}
                 </p>
+              )}
+              {/* §5.F — what the answer changed (or that it changed nothing), with the reasoning */}
+              {q.status !== 'PENDING' && (q.conclusionImpact ?? []).length > 1 && (
+                <div className="rounded-lg border border-slate-700/50 bg-slate-950/40 px-3 py-2 space-y-0.5">
+                  <p className="text-[10px] font-semibold text-slate-400"><T>أثر الإجابة على التقييم</T></p>
+                  {(q.conclusionImpact ?? []).slice(1).map((c, i) => (
+                    <p key={i} className="text-[11px] text-slate-300 leading-relaxed" dir="auto">• {c.note}</p>
+                  ))}
+                </div>
               )}
               {q.status === 'VOIDED' && (
                 <p className="text-[11px] text-slate-500"><T>لم يعد هذا السؤال مطلوباً بعد استكمال إجابة مرتبطة</T></p>

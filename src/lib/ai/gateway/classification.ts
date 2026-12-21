@@ -79,6 +79,10 @@ export const AI_DATA_POLICIES: Record<string, AIDataPolicy> = {
   // authorized callers — the AI interpretation operates at the same
   // CONFIDENTIAL ceiling (never above the caller's own access).
   'quality-analysis': { feature: 'quality-analysis', maxClassification: 'CONFIDENTIAL' },
+  // Corporate Assessment advisory — the caller already passes the
+  // page permission + subject-scope guard before any payload is
+  // built; evaluation context stays at the CONFIDENTIAL ceiling.
+  'assessment-advisory': { feature: 'assessment-advisory', maxClassification: 'CONFIDENTIAL' },
 };
 
 /** Pure check — does a serialized payload contain RESTRICTED markers?

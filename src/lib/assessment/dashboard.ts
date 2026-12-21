@@ -117,27 +117,46 @@ export function buildEmployeeReport(args: {
   findings: AssessmentFinding[];
   questions: ClarificationQuestion[];
   actions: ImprovementAction[];
+  /** Phase 3D additions (§10) — all optional, additive keys. */
+  period?: unknown;
+  coverage?: unknown;
+  historicalAttribution?: unknown;
+  responsibility?: unknown;
+  comparison?: unknown;
+  preliminaryFindings?: unknown;
 }): Record<string, unknown> {
   const { assessment, results, findings, questions, actions } = args;
   return {
     assessmentId: assessment.id,
     scope: assessment.scope,
     period: assessment.periodLabel,
+    // §10 — explicit period details (window, kind, comparison basis).
+    periodDetails: args.period ?? null,
     completeness: assessment.completeness,
     confidence: assessment.confidence,
+    // §4 — data collection coverage + historical attribution honesty.
+    dataCoverage: args.coverage ?? null,
+    historicalAttribution: args.historicalAttribution ?? null,
     performance: results.filter((r) => r.dimension === 'performance'),
     competencies: results.filter((r) => r.dimension === 'management_maturity'),
     qualityIndicators: results.filter((r) => r.dimension === 'process_quality'),
     riskIndicators: results.filter((r) => r.dimension === 'risk'),
     strengths: findings.filter((f) => f.kind === 'strength'),
     developmentOpportunities: findings.filter((f) => f.kind === 'improvement_opportunity' || f.kind === 'weakness'),
+    // §6 — responsibility attribution (advisory, requires validation).
+    responsibilityAttribution: args.responsibility ?? null,
+    // §8 step 5 — preliminary observations (never validated conclusions).
+    preliminaryFindings: args.preliminaryFindings ?? null,
     clarificationQuestions: questions.map((q) => ({
       id: q.id, question: q.question, status: q.status, impact: q.impact, why: q.generationReason,
+      evidence: q.evidenceSummary ?? null,
     })),
     assessmentLimitations: assessment.limitations,
     developmentActions: actions.map((a) => ({
       id: a.id, title: a.title, status: a.status, dueDate: a.dueDate, effectiveness: a.effectiveness.verdict,
     })),
+    // §10 — comparison with the previous compatible assessment only.
+    comparison: args.comparison ?? null,
     disclaimers: DASHBOARD_DISCLAIMERS.slice(0, 3),
   };
 }
@@ -151,6 +170,13 @@ export function buildProcessReport(args: {
   questions: ClarificationQuestion[];
   actions: ImprovementAction[];
   ownerName: string | null;
+  /** Phase 3D additions (§10) — all optional, additive keys. */
+  period?: unknown;
+  coverage?: unknown;
+  historicalAttribution?: unknown;
+  responsibility?: unknown;
+  comparison?: unknown;
+  preliminaryFindings?: unknown;
 }): Record<string, unknown> {
   const { assessment, results, findings, questions, actions, ownerName } = args;
   return {
@@ -158,14 +184,20 @@ export function buildProcessReport(args: {
     processObjectives: assessment.scope.label,
     processOwner: ownerName,
     period: assessment.periodLabel,
+    periodDetails: args.period ?? null,
     completeness: assessment.completeness,
     confidence: assessment.confidence,
+    dataCoverage: args.coverage ?? null,
+    historicalAttribution: args.historicalAttribution ?? null,
     processPerformance: results.filter((r) => r.dimension === 'performance'),
     failurePoints: findings.filter((f) => f.kind === 'weakness' || f.kind === 'risk'),
     risks: findings.filter((f) => f.kind === 'risk'),
     complianceRequirements: results.filter((r) => r.dimension === 'compliance'),
+    responsibilityAttribution: args.responsibility ?? null,
+    preliminaryFindings: args.preliminaryFindings ?? null,
     clarificationQuestions: questions.map((q) => ({
       id: q.id, question: q.question, status: q.status, impact: q.impact, why: q.generationReason,
+      evidence: q.evidenceSummary ?? null,
     })),
     improvementRoadmap: actions
       .slice()
@@ -175,6 +207,7 @@ export function buildProcessReport(args: {
         status: a.status, effectiveness: a.effectiveness.verdict,
       })),
     assessmentLimitations: assessment.limitations,
+    comparison: args.comparison ?? null,
     disclaimers: DASHBOARD_DISCLAIMERS,
   };
 }

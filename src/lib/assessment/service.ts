@@ -17,13 +17,16 @@ import { isEvidenceValidForCompliance } from '@/lib/standards/service';
 import { createSmartNotification } from '@/lib/rules-engine';
 import { buildRiskFactors, type IdentityKeyOf } from '@/lib/risk-intelligence/factors';
 import {
-  answerUnlocksCriterion, detectGaps, followUpGaps, selectQuestionsForWave,
+  answerUnlocksCriterion, detectEvidenceGaps, detectGaps, followUpGaps, selectQuestionsForWave,
   validateAnswer, voidedGapKindsOnAnswer,
   type CriterionDataProbe,
 } from './clarification';
 import {
-  collectAssessmentDataPack, collectKpiFacts, describeKpiFacts, kpiIsNotMeasurable,
+  collectKpiFactsForPeriod, describeKpiPeriodFacts, kpiIsNotMeasurable,
 } from './data-collection';
+import { collectEvidenceManifest } from './evidence';
+import { classifyResponsibilityFromAnswers } from './responsibility';
+import { normalizeAssessmentPeriod, type AssessmentPeriod } from './period';
 import { ensureAssessmentFrameworksSeed, FRAMEWORK_TABLE, getFramework } from './frameworks';
 import {
   recomputeAssessment, findingSignature, bandFromComplianceRows, bandFromRiskLevels,
@@ -67,6 +70,9 @@ export function normalizeAssessment(a: CorporateAssessment): CorporateAssessment
   return {
     ...a,
     scope,
+    // §3 — legacy runs normalize to a single-month period from their
+    // stored periodLabel; newer runs keep the persisted period verbatim.
+    period: normalizeAssessmentPeriod(a.period, a.periodLabel),
     dimensionResults: a.dimensionResults ?? [],
     limitations: a.limitations ?? [],
     frameworkCriteriaSnapshot: a.frameworkCriteriaSnapshot ?? [],
@@ -221,7 +227,10 @@ export interface CreateAssessmentArgs {
   level: AssessmentLevel;
   scopeRefId: string | null;
   scopeLabel: string;
+  /** legacy single-month label — overridden by `period.label` when a period is supplied. */
   periodLabel: string;
+  /** §3 — the explicit, resolved assessment period (persisted verbatim). */
+  period?: AssessmentPeriod | null;
   ownerId: string;
   /** §3 — canonical subject resolution: a REAL record id, never a typed name */
   subjectRefId?: string | null;
@@ -250,6 +259,10 @@ export async function createAssessment(args: CreateAssessmentArgs): Promise<{
     id: c.id, dimension: c.dimension, title: c.title, weight: c.weight, measurement: c.measurement,
     standardCode: c.standardCode,
   }));
+  // §3 — the explicit period is persisted verbatim; the legacy label
+  // follows the period's machine label (single month stays 'YYYY-MM').
+  const period = args.period ?? null;
+  const periodLabel = period ? period.label : args.periodLabel.trim();
   // §3 — resolve the CANONICAL subject (real record id → verified snapshot).
   const subjectRefId = args.subjectRefId ?? args.scopeRefId ?? null;
   const subjectSnapshot = await (async (): Promise<AssessmentSubjectSnapshot | null> => {
@@ -272,7 +285,8 @@ export async function createAssessment(args: CreateAssessmentArgs): Promise<{
     scope: { type: args.level, refId: subjectRefId ?? args.scopeRefId ?? null, label: args.scopeLabel.trim() },
     subjectSnapshot,
     purpose: args.purpose ? String(args.purpose).trim() : null,
-    periodLabel: args.periodLabel.trim(),
+    periodLabel,
+    period,
     ownerId: args.ownerId,
     status: 'draft',
     completeness: 'INSUFFICIENT_DATA',
@@ -381,25 +395,28 @@ export async function recomputeAndPersist(assessmentId: string, now: string): Pr
 
 // ── Clarification engine IO (§6) ───────────────────────────────
 
-/** Probes built from verified DB facts AND the §4 data pack — records
- *  answer what they can; questions fire only on the genuinely unknown. */
-export async function buildProbes(assessment: CorporateAssessment): Promise<CriterionDataProbe[]> {
+/** Probes built from verified DB facts AND the §4 evidence manifest —
+ *  records answer what they can; questions fire only on the genuinely
+ *  unknown. `hrAuthorized` comes from the route (server-derived). */
+export async function buildProbes(
+  assessment: CorporateAssessment,
+  opts?: { hrAuthorized?: boolean },
+): Promise<CriterionDataProbe[]> {
   const results = await loadCriterionResults(assessment.id);
   const findings = await loadFindings(assessment.id);
   const actions = await loadActions(assessment.id);
   const snapshotById = new Map(assessment.frameworkCriteriaSnapshot.map((c) => [c.id, c]));
 
-  // §4 — the automated data pack answers what reliable records answer:
-  // a RESOLVED KPI report with applicable weight IS the approved-target
+  // §4 — the evidence manifest answers what reliable records answer:
+  // a RESOLVED KPI value with applicable weight IS the approved-target
   // fact (no question); absence stays unknown (a question is allowed).
-  const dataPack = assessment.level === 'employee' && assessment.scope.refId
-    ? await collectAssessmentDataPack({
-      level: assessment.level,
-      refId: assessment.scope.refId,
-      periodLabel: assessment.periodLabel,
-      now: new Date().toISOString(),
-    }).catch(() => null)
-    : null;
+  const dataPack = await collectEvidenceManifest({
+    level: assessment.level,
+    refId: assessment.scope.refId,
+    period: normalizeAssessmentPeriod(assessment.period, assessment.periodLabel),
+    hrAuthorized: opts?.hrAuthorized ?? false,
+    now: new Date(),
+  }).catch(() => null);
 
   // Phase 3A compliance rows per linked standard (compliance_link criteria).
   const pendingByStandard = new Map<string, number>();
@@ -455,12 +472,31 @@ export async function buildProbes(assessment: CorporateAssessment): Promise<Crit
   return probes;
 }
 
-/** Generate the next wave of clarification questions (adaptive). */
-export async function generateClarificationWave(assessmentId: string, actorId: string, now: string): Promise<ClarificationQuestion[]> {
+/** Generate the next wave of clarification questions (adaptive).
+ *  §5 — gaps come from BOTH the criterion probes and the collected
+ *  evidence manifest; waves continue while material gaps remain
+ *  (bounded by the per-wave usability cap and the anti-runaway total). */
+export async function generateClarificationWave(
+  assessmentId: string,
+  actorId: string,
+  now: string,
+  opts?: { hrAuthorized?: boolean },
+): Promise<ClarificationQuestion[]> {
   const assessment = await getAssessment(assessmentId);
   if (!assessment) throw new AssessmentRuleError('التقييم غير موجود.', 'ASSESSMENT_NOT_FOUND');
-  const probes = await buildProbes(assessment);
-  const gaps = detectGaps(probes, assessment.level);
+  const probes = await buildProbes(assessment, { hrAuthorized: opts?.hrAuthorized ?? false });
+  const probeGaps = detectGaps(probes, assessment.level);
+  // §5.A — evidence-driven gaps from the collected manifest.
+  const manifest = await collectEvidenceManifest({
+    level: assessment.level,
+    refId: assessment.scope.refId,
+    period: normalizeAssessmentPeriod(assessment.period, assessment.periodLabel),
+    hrAuthorized: opts?.hrAuthorized ?? false,
+    now: new Date(now),
+  }).catch(() => null);
+  const criteria = assessment.frameworkCriteriaSnapshot.map((c) => ({ id: c.id, dimension: c.dimension }));
+  const evidenceGaps = manifest ? detectEvidenceGaps(manifest, criteria) : [];
+  const gaps = [...probeGaps, ...evidenceGaps];
   const existing = await loadQuestions(assessmentId);
   const wave = selectQuestionsForWave(gaps, existing);
   const created: ClarificationQuestion[] = [];
@@ -474,6 +510,8 @@ export async function generateClarificationWave(assessmentId: string, actorId: s
       criterionId: gap.criterionId,
       dimension: gap.dimension,
       generationReason: gap.generationReason,
+      evidenceSummary: gap.evidenceSummary ?? null,
+      evidenceBasis: gap.evidenceBasis ?? [],
       question: gap.question,
       answerType: gap.answerType,
       options: gap.options,
@@ -507,7 +545,15 @@ export async function answerClarification(args: {
   respondentId: string;
   managerConfirmed: boolean;
   now: string;
-}): Promise<{ question: ClarificationQuestion; followUps: ClarificationQuestion[]; voidedIds: string[] }> {
+}): Promise<{
+  question: ClarificationQuestion;
+  followUps: ClarificationQuestion[];
+  voidedIds: string[];
+  /** §6 — advisory attribution classification when the answer carries one. */
+  responsibility: import('./types').ResponsibilityAssessment | null;
+  /** §5.F — criteria whose deterministic result the answer changed. */
+  criteriaChanged: Array<{ criterionId: string; criterionTitle: string; from: string; to: string }>;
+}> {
   const rawQuestion = await getById<ClarificationQuestion>(TABLES.questions, args.questionId);
   if (!rawQuestion) throw new AssessmentRuleError('السؤال غير موجود.', 'QUESTION_NOT_FOUND');
   const q = normalizeQuestion(rawQuestion);
@@ -535,6 +581,15 @@ export async function answerClarification(args: {
       { at: args.now, note: `أجاب ${args.respondentId} — ${check.label}. إعادة تقييم المعايير المرتبطة.` },
     ],
   };
+  // §6 — attribution answers carry an advisory responsibility trace
+  // (documented mapping; conflicts stay UNDETERMINED; never a verdict).
+  const responsibility = classifyResponsibilityFromAnswers([answered]);
+  if (responsibility) {
+    answered.conclusionImpact = [
+      ...answered.conclusionImpact,
+      { at: args.now, note: responsibility.rationale },
+    ];
+  }
   await updateRecord(TABLES.questions, q.id, stripUndefined(answered) as unknown as Record<string, unknown>);
 
   // Adaptive effects: void questions the answer made unnecessary.
@@ -597,8 +652,56 @@ export async function answerClarification(args: {
     await createRecordWithId(TABLES.questions, fq.id, stripUndefined(fq) as unknown as Record<string, unknown>);
   }
 
+  // §5.F — answer impact: a VALIDATED answer that changes the evidence
+  // of a clarification-measured criterion recalculates ONLY that
+  // criterion (never a blanket rescore); the change is traced on the
+  // question's audit trail. Evidence is not an automatic bonus — the
+  // deterministic answerBandMap decides, and results may stay as they
+  // were (recorded honestly as unchanged).
+  const criteriaChanged: Array<{ criterionId: string; criterionTitle: string; from: string; to: string }> = [];
+  if (answered.criterionId) {
+    const assessment = await getAssessment(q.assessmentId);
+    const snapEntry = assessment?.frameworkCriteriaSnapshot.find((c) => c.id === answered.criterionId);
+    if (snapEntry?.measurement === 'clarification') {
+      const rows = await loadCriterionResults(q.assessmentId);
+      const row = rows.find((r) => r.criterionId === answered.criterionId);
+      if (row) {
+        const beforeState = row.dataState;
+        const beforeBand = row.band;
+        const next = await autoEvaluateCriterion({
+          assessmentId: q.assessmentId,
+          criterionResultId: row.id,
+          actorId: 'clarification_engine',
+          now: args.now,
+        });
+        if (next.dataState !== beforeState || next.band !== beforeBand) {
+          criteriaChanged.push({
+            criterionId: row.criterionId,
+            criterionTitle: row.criterionTitle,
+            from: beforeBand !== null ? String(beforeBand) : beforeState,
+            to: next.band !== null ? String(next.band) : next.dataState,
+          });
+        }
+      }
+    }
+  }
+  if (responsibility || criteriaChanged.length > 0) {
+    const notes: Array<{ at: string; note: string }> = [];
+    if (criteriaChanged.length > 0) {
+      notes.push({
+        at: args.now,
+        note: `أثر الإجابة على التقييم: ${criteriaChanged.map((c) => `«${c.criterionTitle}» من ${c.from} إلى ${c.to}`).join('؛ ')}.`,
+      });
+    }
+    await updateRecord(TABLES.questions, q.id, stripUndefined({
+      conclusionImpact: [...answered.conclusionImpact, ...notes],
+      updatedAt: args.now,
+    }) as unknown as Record<string, unknown>);
+    answered.conclusionImpact = [...answered.conclusionImpact, ...notes];
+  }
+
   await recomputeAndPersist(q.assessmentId, args.now);
-  return { question: answered, followUps: createdFollowUps, voidedIds };
+  return { question: answered, followUps: createdFollowUps, voidedIds, responsibility, criteriaChanged };
 }
 
 /** Does this question's answer unlock deterministic scoring of its criterion? */
@@ -790,29 +893,51 @@ export async function autoEvaluateCriterion(args: {
       trailNote = 'تقرير KPI الفردي ينطبق على تقييم الموظف فقط — لا يُفترض صفر';
       sourceRefs.kpiNote = trailNote;
     } else {
-      const kpi = await collectKpiFacts(assessment.scope.refId, assessment.periodLabel);
-      trailNote = describeKpiFacts(kpi);
+      // §3 — the period is the assessment's persisted window. A single
+      // month keeps the EXACT legacy single-report branches; a bounded
+      // window aggregates the per-month engine ratios VERBATIM (mean of
+      // weightedTotal/availableWeight per month — no renormalization)
+      // and discloses months without stored values.
+      const period = normalizeAssessmentPeriod(assessment.period, assessment.periodLabel);
+      const kpi = await collectKpiFactsForPeriod(assessment.scope.refId, period);
+      trailNote = describeKpiPeriodFacts(kpi);
       sourceRefs.note = trailNote;
-      if (kpiIsNotMeasurable(kpi)) {
-        // The canonical engine itself states that no KPI applies — nothing to measure.
-        forcedState = 'NOT_MEASURABLE';
-        sourceRefs.kpiOutcome = String(kpi.outcomeStatus);
-      } else if (kpi.hasResult && kpi.overallStatus === 'COMPLETE'
-          && kpi.weightedTotal !== null && kpi.availableWeight !== null && kpi.availableWeight > 0) {
-        // COMPLETE is the ENGINE's verdict (every active component carries a
-        // value). The numbers are read verbatim; only the 0–4 translation
-        // is the assessment's. An INCOMPLETE result is never renormalised
-        // onto its available weight — it stays insufficient, with the
-        // engine's partial figures quoted in the trail note.
-        band = bandFromKpiRatio(kpi.weightedTotal / kpi.availableWeight);
-        sourceRefs.kpiEngine = 'kpi-reporting/EMPLOYEE';
-        sourceRefs.kpiMonth = kpi.monthKey;
-        sourceRefs.kpiTotal = `${kpi.weightedTotal}/${kpi.availableWeight}`;
-        if (kpi.schemeTitle) sourceRefs.scheme = kpi.schemeTitle;
+      if (period.months.length === 1) {
+        if (kpiIsNotMeasurable(kpi)) {
+          // The canonical engine itself states that no KPI applies — nothing to measure.
+          forcedState = 'NOT_MEASURABLE';
+          sourceRefs.kpiOutcome = String(kpi.outcomeStatus);
+        } else if (kpi.hasResult && kpi.overallStatus === 'COMPLETE'
+            && kpi.weightedTotal !== null && kpi.availableWeight !== null && kpi.availableWeight > 0) {
+          // COMPLETE is the ENGINE's verdict (every active component carries a
+          // value). The numbers are read verbatim; only the 0–4 translation
+          // is the assessment's. An INCOMPLETE result is never renormalised
+          // onto its available weight — it stays insufficient, with the
+          // engine's partial figures quoted in the trail note.
+          band = bandFromKpiRatio(kpi.weightedTotal / kpi.availableWeight);
+          sourceRefs.kpiEngine = 'kpi-reporting/EMPLOYEE';
+          sourceRefs.kpiMonth = kpi.monthKey;
+          sourceRefs.kpiTotal = `${kpi.weightedTotal}/${kpi.availableWeight}`;
+          if (kpi.schemeTitle) sourceRefs.scheme = kpi.schemeTitle;
+        } else {
+          forcedState = 'INSUFFICIENT_DATA';
+          if (kpi.outcomeStatus) sourceRefs.kpiOutcome = kpi.outcomeStatus;
+          if (kpi.monthKey !== assessment.periodLabel) sourceRefs.kpiMonth = kpi.monthKey;
+        }
       } else {
-        forcedState = 'INSUFFICIENT_DATA';
-        if (kpi.outcomeStatus) sourceRefs.kpiOutcome = kpi.outcomeStatus;
-        if (kpi.monthKey !== assessment.periodLabel) sourceRefs.kpiMonth = kpi.monthKey;
+        const valueMonths = (kpi.months ?? []).filter((m) => m.weightedTotal !== null && (m.availableWeight ?? 0) > 0);
+        if (kpi.hasResult && kpi.meanRatio !== null && valueMonths.length > 0) {
+          band = bandFromKpiRatio(kpi.meanRatio);
+          sourceRefs.kpiEngine = 'kpi-reporting/EMPLOYEE + monthSnapshots (frozen-first)';
+          sourceRefs.kpiMonths = valueMonths.map((m) => `${m.month}:${m.weightedTotal}/${m.availableWeight}`).join(',');
+          sourceRefs.kpiMeanRatio = String(kpi.meanRatio);
+          if (kpi.monthsMissing.length > 0) sourceRefs.kpiMissingMonths = kpi.monthsMissing.join(',');
+          if (kpi.schemeTitle) sourceRefs.scheme = kpi.schemeTitle;
+        } else {
+          forcedState = 'INSUFFICIENT_DATA';
+          if (kpi.outcomeStatus) sourceRefs.kpiOutcome = kpi.outcomeStatus;
+          if (kpi.monthsMissing.length > 0) sourceRefs.kpiMissingMonths = kpi.monthsMissing.join(',');
+        }
       }
     }
   } else if (measurement === 'risk_link') {

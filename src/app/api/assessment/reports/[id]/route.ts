@@ -6,11 +6,18 @@
 // ══════════════════════════════════════════════════════════════
 
 import { NextRequest, NextResponse } from 'next/server';
+import { getAll } from '@/lib/db';
 import { requireAuth, verifyPermission } from '@/lib/verify-permission';
 import {
   assessmentSubjectInScope, getAssessment, loadActions, loadCriterionResults, loadFindings, loadQuestions,
+  normalizeAssessment, TABLES,
 } from '@/lib/assessment/service';
 import { buildEmployeeReport, buildProcessReport } from '@/lib/assessment/dashboard';
+import { collectEvidenceManifest, describeCoverage } from '@/lib/assessment/evidence';
+import { normalizeAssessmentPeriod } from '@/lib/assessment/period';
+import { classifyResponsibilityFromAnswers } from '@/lib/assessment/responsibility';
+import { explainDifference, latestComparableAssessment } from '@/lib/assessment/comparison';
+import type { CorporateAssessment } from '@/lib/assessment/types';
 
 export async function GET(
   request: NextRequest,
@@ -48,9 +55,63 @@ export async function GET(
       justification: r.justification,
     }));
 
+    // §10 — period details, collection coverage, historical attribution,
+    // advisory responsibility, and a compatible-pair comparison.
+    const hrGate = await verifyPermission(request, 'hrDeductions', 'view');
+    const [manifest, prior] = await Promise.all([
+      collectEvidenceManifest({
+        level: assessment.level,
+        refId: assessment.scope?.refId ?? null,
+        period: normalizeAssessmentPeriod(assessment.period, assessment.periodLabel),
+        hrAuthorized: hrGate.allowed,
+      }).catch(() => null),
+      (async () => {
+        // §10 — only a COMPATIBLE prior run (same subject + framework
+        // version) is comparable; anything else is explained, not compared.
+        const all = await getAll<CorporateAssessment>(TABLES.assessments);
+        return latestComparableAssessment(assessment, all.map(normalizeAssessment));
+      })(),
+    ]);
+    const comparisonNote = prior ? explainDifference(prior, assessment) : null;
+    const comparison = prior
+      ? {
+        previousAssessmentId: prior.id,
+        previousTitle: prior.title,
+        previousPeriodLabel: prior.periodLabel,
+        note: comparisonNote ? { kind: comparisonNote.kind, text: comparisonNote.text } : null,
+      }
+      : null;
+
     const report = type === 'process'
-      ? buildProcessReport({ assessment, results: reportRows, findings, questions, actions, ownerName: assessment.ownerId })
-      : buildEmployeeReport({ assessment, results: reportRows, findings, questions, actions });
+      ? buildProcessReport({
+        assessment, results: reportRows, findings, questions, actions,
+        ownerName: assessment.ownerId,
+        period: {
+          label: assessment.periodLabel,
+          kind: assessment.period?.kind ?? 'month',
+          fromMonth: assessment.period?.fromMonth ?? null,
+          toMonth: assessment.period?.toMonth ?? null,
+        },
+        coverage: manifest ? { summary: describeCoverage(manifest.coverage), ...manifest.coverage } : null,
+        historicalAttribution: manifest?.historicalAttribution ?? null,
+        responsibility: classifyResponsibilityFromAnswers(questions),
+        preliminaryFindings: manifest?.preliminaryFindings ?? null,
+        comparison,
+      })
+      : buildEmployeeReport({
+        assessment, results: reportRows, findings, questions, actions,
+        period: {
+          label: assessment.periodLabel,
+          kind: assessment.period?.kind ?? 'month',
+          fromMonth: assessment.period?.fromMonth ?? null,
+          toMonth: assessment.period?.toMonth ?? null,
+        },
+        coverage: manifest ? { summary: describeCoverage(manifest.coverage), ...manifest.coverage } : null,
+        historicalAttribution: manifest?.historicalAttribution ?? null,
+        responsibility: classifyResponsibilityFromAnswers(questions),
+        preliminaryFindings: manifest?.preliminaryFindings ?? null,
+        comparison,
+      });
     return NextResponse.json(report);
   } catch (error) {
     console.error('[GET /api/assessment/reports/[id]] Error:', error);

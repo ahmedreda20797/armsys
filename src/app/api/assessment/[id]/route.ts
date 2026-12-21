@@ -7,13 +7,16 @@
 // ══════════════════════════════════════════════════════════════
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getById, updateRecord } from '@/lib/db';
+import { getAll, getById, updateRecord } from '@/lib/db';
 import { requireAuth, verifyPermission } from '@/lib/verify-permission';
 import { pushHistory, stripUndefined } from '@/lib/standards/service';
+import { classifyResponsibilityFromAnswers } from '@/lib/assessment/responsibility';
+import { explainDifference, latestComparableAssessment } from '@/lib/assessment/comparison';
 import {
   AssessmentRuleError, assessmentSubjectInScope, autoEvaluateCriterion, createFinding,
   evidenceStatusMap, generateClarificationWave, generatePlanFromFindings, getAssessment,
-  loadActions, loadCriterionResults, loadFindings, loadQuestions, recomputeAndPersist, TABLES,
+  loadActions, loadCriterionResults, loadFindings, loadQuestions, normalizeAssessment,
+  recomputeAndPersist, TABLES,
 } from '@/lib/assessment/service';
 import type {
   AssessmentCriterionResult, AssessmentFinding, CorporateAssessment,
@@ -46,7 +49,26 @@ export async function GET(
       loadQuestions(id),
       loadActions(id),
     ]);
-    return NextResponse.json({ assessment, results, findings, questions, actions });
+    // §6 — advisory responsibility attribution from the answered
+    // attribution questions (pure, deterministic, requiresValidation).
+    const responsibility = classifyResponsibilityFromAnswers(questions);
+    // §10 — comparison ONLY with a compatible prior assessment (same
+    // subject, same framework version); incompatible pairs explain the
+    // limitation instead of comparing. Finalized runs are never modified.
+    const all = await getAll<CorporateAssessment>(TABLES.assessments);
+    const prior = latestComparableAssessment(assessment, all.map(normalizeAssessment));
+    const comparisonNote = prior ? explainDifference(prior, assessment) : null;
+    const comparison = prior
+      ? {
+        previousAssessmentId: prior.id,
+        previousTitle: prior.title,
+        previousPeriodLabel: prior.periodLabel,
+        note: comparisonNote
+          ? { kind: comparisonNote.kind, text: comparisonNote.text }
+          : null,
+      }
+      : null;
+    return NextResponse.json({ assessment, results, findings, questions, actions, responsibility, comparison });
   } catch (error) {
     console.error('[GET /api/assessment/[id]] Error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
@@ -204,7 +226,10 @@ export async function PUT(
     if (op === 'generate_clarifications') {
       const gate = await verifyPermission(request, 'corporateAssessment', 'update');
       if (!gate.allowed) return NextResponse.json({ error: gate.error }, { status: 403 });
-      const created = await generateClarificationWave(id, auth.userId, now);
+      // §4 — hrDeductions evidence follows ITS OWN authorization gate;
+      // without it the manifest reports ACCESS_DENIED (never silent).
+      const hrGate = await verifyPermission(request, 'hrDeductions', 'view');
+      const created = await generateClarificationWave(id, auth.userId, now, { hrAuthorized: hrGate.allowed });
       return NextResponse.json({ questions: created, created: created.length }, { status: 201 });
     }
 

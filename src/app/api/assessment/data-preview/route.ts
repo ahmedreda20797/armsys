@@ -1,15 +1,25 @@
 // ══════════════════════════════════════════════════════════════
 //  GET /api/assessment/data-preview — §4.3 pre-assessment overview
+//  + §4 Evidence Collection MANIFEST (Phase 3D).
 //
-//  Query: level · refId · periodLabel
+//  Query: level · refId · periodLabel (legacy single month)
+//         · kind (month|previous_month|last_3_months|last_6_months|
+//           last_12_months|custom_range|full_history)
+//         · fromMonth · toMonth (custom_range / anchors)
+//
 //  Scope-enforced server-side: requesting an out-of-scope employee
-//  returns 403 before any operational records are read.
+//  returns 403 before any operational records are read. hrDeductions
+//  evidence carries its OWN authorization gate (ACCESS_DENIED in the
+//  manifest when the caller lacks it — never silently skipped).
 // ══════════════════════════════════════════════════════════════
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, verifyPermission } from '@/lib/verify-permission';
 import { authScopeViewer, employeeInScope, resolveEmployeeScopeFromDb } from '@/lib/scope/server';
-import { collectAssessmentDataPack } from '@/lib/assessment/data-collection';
+import { collectEvidenceManifest, manifestToDataPack, describeCoverage } from '@/lib/assessment/evidence';
+import {
+  resolveAssessmentPeriod, PERIOD_KINDS, isMonthKey, PeriodError, type AssessmentPeriod,
+} from '@/lib/assessment/period';
 import { unitEmployeeIds, unitWithinScope } from '@/lib/assessment/subjects';
 import type { AssessmentLevel } from '@/lib/assessment/types';
 
@@ -25,10 +35,36 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const level = (searchParams.get('level') ?? 'employee') as AssessmentLevel;
     const refId = searchParams.get('refId') ? String(searchParams.get('refId')) : null;
-    const periodLabel = searchParams.get('periodLabel') || new Date().toISOString().slice(0, 7);
+    const periodLabel = searchParams.get('periodLabel');
+    const kindParam = searchParams.get('kind');
+    const fromMonth = searchParams.get('fromMonth');
+    const toMonth = searchParams.get('toMonth');
 
     if (!VALID_LEVELS.includes(level)) {
       return NextResponse.json({ error: 'مستوى تقييم غير صالح' }, { status: 400 });
+    }
+
+    // §3 — the explicit period resolves server-side; legacy month-only
+    // callers (periodLabel) keep working unchanged.
+    let period: AssessmentPeriod;
+    try {
+      if (kindParam && (PERIOD_KINDS as readonly string[]).includes(kindParam)) {
+        period = resolveAssessmentPeriod({
+          kind: kindParam as never,
+          fromMonth: fromMonth ?? (periodLabel && isMonthKey(periodLabel) ? periodLabel : null),
+          toMonth: toMonth ?? (periodLabel && isMonthKey(periodLabel) ? periodLabel : null),
+        });
+      } else {
+        period = resolveAssessmentPeriod({
+          kind: 'month',
+          fromMonth: periodLabel && isMonthKey(periodLabel) ? periodLabel : null,
+        });
+      }
+    } catch (e) {
+      if (e instanceof PeriodError) {
+        return NextResponse.json({ error: e.message, errorKey: e.errorKey }, { status: 400 });
+      }
+      throw e;
     }
 
     // §16 — enforce subject scope BEFORE reading any operational records:
@@ -45,13 +81,25 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    const pack = await collectAssessmentDataPack({
+    // hrDeductions evidence needs its own authorization (§4 — ACCESS_DENIED
+    // is a status, not a silent skip).
+    const hrGate = await verifyPermission(request, 'hrDeductions', 'view');
+
+    const manifest = await collectEvidenceManifest({
       level,
       refId,
-      periodLabel,
-      now: new Date().toISOString(),
+      period,
+      hrAuthorized: hrGate.allowed,
+      now: new Date(),
     });
-    return NextResponse.json(pack);
+    const pack = manifestToDataPack(manifest);
+    return NextResponse.json({
+      ...pack,
+      manifest,
+      preliminaryFindings: manifest.preliminaryFindings,
+      coverageSummary: describeCoverage(manifest.coverage),
+      historicalAttribution: manifest.historicalAttribution,
+    });
   } catch (error) {
     console.error('[GET /api/assessment/data-preview] Error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

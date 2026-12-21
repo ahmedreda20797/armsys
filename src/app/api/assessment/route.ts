@@ -50,10 +50,11 @@ export async function POST(request: NextRequest) {
     if (!gate.allowed) return NextResponse.json({ error: gate.error }, { status: 403 });
 
     const body = await request.json();
-    const { frameworkId, title, level, scopeRefId, subjectRefId, scopeLabel, periodLabel, purpose } = body as {
+    const { frameworkId, title, level, scopeRefId, subjectRefId, scopeLabel, periodLabel, purpose, period } = body as {
       frameworkId?: string; title?: string; level?: string;
       scopeRefId?: string | null; subjectRefId?: string | null;
       scopeLabel?: string; periodLabel?: string; purpose?: string | null;
+      period?: { kind?: string; fromMonth?: string | null; toMonth?: string | null; anchorMonth?: string | null } | null;
     };
     const resolvedRefId = subjectRefId ? String(subjectRefId) : scopeRefId ? String(scopeRefId) : null;
     if (!frameworkId || !title || !level || (!scopeLabel && !resolvedRefId)) {
@@ -62,6 +63,32 @@ export async function POST(request: NextRequest) {
     const validLevels = ['employee', 'team', 'department', 'process', 'workflow', 'organization'];
     if (!validLevels.includes(level)) {
       return NextResponse.json({ error: 'مستوى تقييم غير صالح' }, { status: 400 });
+    }
+
+    // §3 — the period is EXPLICIT and resolved server-side (the client
+    // selection is never trusted verbatim). A legacy month-only body
+    // still works: periodLabel 'YYYY-MM' → month kind.
+    const { resolveAssessmentPeriod, PERIOD_KINDS, isMonthKey, PeriodError } =
+      await import('@/lib/assessment/period');
+    let resolvedPeriod: import('@/lib/assessment/period').AssessmentPeriod | null = null;
+    try {
+      if (period && typeof period.kind === 'string' && (PERIOD_KINDS as readonly string[]).includes(period.kind)) {
+        resolvedPeriod = resolveAssessmentPeriod({
+          kind: period.kind as never,
+          fromMonth: period.fromMonth ?? null,
+          toMonth: period.toMonth ?? null,
+          anchorMonth: period.anchorMonth ?? null,
+        });
+      } else if (periodLabel && isMonthKey(periodLabel)) {
+        resolvedPeriod = resolveAssessmentPeriod({ kind: 'month', fromMonth: periodLabel });
+      } else if (period && period.kind) {
+        return NextResponse.json({ error: 'نوع فترة التقييم غير صالح' }, { status: 400 });
+      }
+    } catch (e) {
+      if (e instanceof PeriodError) {
+        return NextResponse.json({ error: e.message, errorKey: e.errorKey }, { status: 400 });
+      }
+      throw e;
     }
 
     // §3/§16 — the subject must be a REAL record inside the caller's
@@ -102,6 +129,7 @@ export async function POST(request: NextRequest) {
       subjectRefId: resolvedRefId,
       scopeLabel: resolvedScopeLabel || resolvedRefId || '',
       periodLabel: periodLabel ? String(periodLabel) : new Date().toISOString().slice(0, 7),
+      period: resolvedPeriod,
       purpose: purpose ? String(purpose) : null,
       ownerId: auth.userId,
       now: new Date().toISOString(),

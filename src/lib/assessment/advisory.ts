@@ -117,37 +117,8 @@ export function draftPlanAdvisory(
   };
 }
 
-/** Explain dimension movement between two versions of the same scope —
- *  cites both assessments; never compares incompatible framework versions. */
-export function explainDifference(
-  prev: CorporateAssessment,
-  next: CorporateAssessment,
-): AdvisoryDraft | null {
-  if (prev.frameworkId !== next.frameworkId || prev.frameworkVersion !== next.frameworkVersion) {
-    return {
-      kind: 'trend_note',
-      basedOn: [prev.id, next.id],
-      text: 'لا مقارنة: إطاρα التقييمين بنسختي معايير مختلفتين — المقارنة التاريخية تتم بين نسخ متوافقة فقط.',
-      source: 'clarification_engine',
-      requiresValidation: false,
-    };
-  }
-  const moved: Array<{ dimension: DimensionResult['dimension']; prev: number; next: number }> = [];
-  for (const d of next.dimensionResults) {
-    const p = prev.dimensionResults.find((x) => x.dimension === d.dimension);
-    if (p?.band != null && d.band != null && Math.abs(d.band - p.band) >= 0.5) {
-      moved.push({ dimension: d.dimension, prev: p.band, next: d.band });
-    }
-  }
-  if (moved.length === 0) return null;
-  const text = moved.map((m) =>
-    `${DIMENSION_LABELS[m.dimension]}: ${m.prev} → ${m.next} (${m.next > m.prev ? 'تحسن' : 'تراجع'})`,
-  ).join('؛ ');
-  return {
-    kind: 'pattern_explanation',
-    basedOn: [prev.id, next.id],
-    text: `تغيرات دالة بين التقييمين (نفس نسخة الإطار): ${text}. اقرأها مع نتائج المعايير وأسئلة التوضيح قبل استخلاص السبب.`,
-    source: 'clarification_engine',
-    requiresValidation: false,
-  };
-}
+// Historical comparison (§10) is REPORTING, not advisory — its pure
+// implementation lives in ./comparison. It is re-exported here so the
+// Phase 3B contract (import from '../advisory') keeps resolving, while
+// routes import it from ./comparison and stay free of advisory imports.
+export { explainDifference, isComparablePair, latestComparableAssessment } from './comparison';

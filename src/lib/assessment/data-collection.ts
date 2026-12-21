@@ -27,6 +27,7 @@ import { getEmployeePerformance } from '@/lib/employee-performance';
 import { recordInMonth, RISK_MONTH_FIELDS } from '@/lib/risk-intelligence/factors';
 import { loadOrgIndex, resolveEmployeeOrgLabels } from '@/lib/reports/employee-org';
 import { unitEmployeeIds } from './subjects';
+import { currentMonthKey, type AssessmentPeriod } from './period';
 import type {
   AssessmentDataPack, AssessmentLevel, DataSourceItem,
 } from './types';
@@ -118,6 +119,174 @@ export async function collectKpiFacts(employeeId: string, periodLabel: string): 
 /** True when the engine itself reported that no KPI applies to this subject/period. */
 export function kpiIsNotMeasurable(kpi: KpiFacts): boolean {
   return kpi.outcomeStatus !== null && KPI_NOT_MEASURABLE_OUTCOMES.has(kpi.outcomeStatus);
+}
+
+// ── §3/§4.4 — period-aware KPI facts (multi-month windows) ──────
+
+interface SnapshotKpiRow {
+  id?: string;
+  monthKey?: string;
+  kpiResults?: Record<string, { weightedTotal?: number | null; availableWeight?: number | null; overallStatus?: string | null; schemeName?: string | null; finalizedAt?: string | null } | undefined>;
+}
+
+/** One month's KPI slice — each value is the engine's/snapshot's VERBATIM. */
+export interface KpiMonthFact {
+  month: string;
+  weightedTotal: number | null;
+  availableWeight: number | null;
+  overallStatus: string | null;
+  schemeName: string | null;
+  /** 'engine' = live engine read · 'frozen' = closed snapshot verbatim. */
+  basis: 'engine' | 'frozen';
+}
+
+export interface KpiPeriodFacts extends KpiFacts {
+  /** per-month slices inside the window (ascending months). */
+  months: KpiMonthFact[];
+  monthsWithValues: number;
+  /** window months with NO stored value — disclosed, never zero-filled. */
+  monthsMissing: string[];
+  /** mean of per-month weightedTotal/availableWeight over value months. */
+  meanRatio: number | null;
+  firstValue: number | null;
+  lastValue: number | null;
+  /** lastValue − firstValue (null unless ≥2 value months). */
+  decline: number | null;
+}
+
+function emptyPeriodFacts(months: KpiMonthFact[]): KpiPeriodFacts {
+  const withValues = months.filter((m) => m.weightedTotal !== null && (m.availableWeight ?? 0) > 0);
+  const missing = months.filter((m) => m.weightedTotal === null).map((m) => m.month);
+  return {
+    hasResult: false, outcomeStatus: null, rowStatus: null, overallStatus: null, message: null,
+    schemeTitle: null, weightedTotal: null, availableWeight: null, schemeWeight: null,
+    monthKey: months.at(-1)?.month ?? '',
+    months, monthsWithValues: withValues.length, monthsMissing: missing,
+    meanRatio: null, firstValue: null, lastValue: null, decline: null,
+  };
+}
+
+/**
+ * Canonical KPI facts across the EXPLICIT assessment period:
+ *   • single-month period → the engine read verbatim (identical to
+ *     collectKpiFacts — the historical single-month behavior);
+ *   • multi-month → frozen snapshot values per closed month VERBATIM
+ *     plus the live engine for the current month; months without a
+ *     stored result are MISSING (disclosed), never recomputed, never
+ *     zero-filled. The aggregate ratio is the MEAN of the per-month
+ *     engine ratios — no renormalization onto a different weight base.
+ */
+export async function collectKpiFactsForPeriod(
+  employeeId: string,
+  period: AssessmentPeriod,
+  now: Date = new Date(),
+): Promise<KpiPeriodFacts> {
+  // Single-month periods keep the exact legacy single-report path.
+  if (period.months.length === 1) {
+    const base = await collectKpiFacts(employeeId, period.months[0]!);
+    const monthFact: KpiMonthFact = {
+      month: base.monthKey,
+      weightedTotal: base.weightedTotal,
+      availableWeight: base.availableWeight,
+      overallStatus: base.overallStatus,
+      schemeName: base.schemeTitle,
+      basis: 'engine',
+    };
+    return {
+      ...base,
+      months: [monthFact],
+      monthsWithValues: base.weightedTotal !== null && (base.availableWeight ?? 0) > 0 ? 1 : 0,
+      monthsMissing: base.weightedTotal === null ? [base.monthKey] : [],
+      meanRatio: base.weightedTotal !== null && (base.availableWeight ?? 0) > 0
+        ? base.weightedTotal / (base.availableWeight as number)
+        : null,
+      firstValue: base.weightedTotal,
+      lastValue: base.weightedTotal,
+      decline: null,
+    };
+  }
+
+  const months = period.months;
+  try {
+    const snapshots = await getAll<SnapshotKpiRow>('monthSnapshots');
+    const snapshotByMonth = new Map<string, SnapshotKpiRow>();
+    for (const snap of snapshots) {
+      const mk = typeof snap.monthKey === 'string' ? snap.monthKey : typeof snap.id === 'string' ? snap.id : null;
+      if (mk) snapshotByMonth.set(mk, snap);
+    }
+    const current = currentMonthKey(now);
+    const out: KpiMonthFact[] = [];
+    for (const month of months) {
+      if (month === current) {
+        // Live month → the engine itself (frozen-first inside).
+        const f = await collectKpiFacts(employeeId, month);
+        out.push({
+          month, weightedTotal: f.weightedTotal, availableWeight: f.availableWeight,
+          overallStatus: f.overallStatus, schemeName: f.schemeTitle, basis: 'engine',
+        });
+        continue;
+      }
+      const entry = snapshotByMonth.get(month)?.kpiResults?.[employeeId];
+      out.push({
+        month,
+        weightedTotal: entry && typeof entry.weightedTotal === 'number' ? entry.weightedTotal : null,
+        availableWeight: entry && typeof entry.availableWeight === 'number' ? entry.availableWeight : null,
+        overallStatus: entry?.overallStatus ?? null,
+        schemeName: entry?.schemeName ?? null,
+        basis: 'frozen',
+      });
+    }
+
+    const withValues = out.filter((m) => m.weightedTotal !== null && (m.availableWeight ?? 0) > 0);
+    const ratios = withValues.map((m) => (m.weightedTotal as number) / (m.availableWeight as number));
+    const meanRatio = ratios.length > 0
+      ? Math.round((ratios.reduce((s, r) => s + r, 0) / ratios.length) * 10000) / 10000
+      : null;
+    const firstValue = withValues.length > 0 ? withValues[0]!.weightedTotal : null;
+    const lastValue = withValues.length > 0 ? withValues.at(-1)!.weightedTotal : null;
+    const decline = withValues.length >= 2 && firstValue !== null && lastValue !== null
+      ? Math.round((lastValue - firstValue) * 100) / 100
+      : null;
+
+    const schemeTitle = withValues.map((m) => m.schemeName).find(Boolean) ?? null;
+    const message = withValues.length === 0
+      ? `لا توجد قيم مؤشرات مخزنة لأي شهر داخل الفترة (${months.join('، ')}) — الأشهر المفتوحة تاريخياً لا تُعاد صياغتها`
+      : `قيم المؤشرات عبر ${String(withValues.length)} من ${String(months.length)} شهراً داخل الفترة`
+        + (decline !== null ? ` — من ${String(firstValue)} إلى ${String(lastValue)}` : '')
+        + (out.length - withValues.length > 0 ? ` (بلا قيم: ${out.filter((m) => m.weightedTotal === null).map((m) => m.month).join('، ')})` : '');
+
+    return {
+      hasResult: withValues.length > 0,
+      outcomeStatus: withValues.length > 0 ? 'PERIOD_RESOLVED' : 'NO_VALUES_IN_PERIOD',
+      rowStatus: null,
+      overallStatus: withValues.length > 0 ? 'COMPLETE' : null,
+      message,
+      schemeTitle,
+      weightedTotal: lastValue,
+      availableWeight: withValues.length > 0 ? withValues.at(-1)!.availableWeight : null,
+      schemeWeight: null,
+      monthKey: months.at(-1) ?? '',
+      months: out,
+      monthsWithValues: withValues.length,
+      monthsMissing: out.filter((m) => m.weightedTotal === null).map((m) => m.month),
+      meanRatio,
+      firstValue,
+      lastValue,
+      decline,
+    };
+  } catch (error) {
+    console.error('[assessment/data-collection] period KPI read failed:', error);
+    return emptyPeriodFacts(months.map((month) => ({
+      month, weightedTotal: null, availableWeight: null, overallStatus: null, schemeName: null, basis: 'frozen' as const,
+    })));
+  }
+}
+
+/** Plain-Arabic explanation of period KPI facts (multi-month aware). */
+export function describeKpiPeriodFacts(kpi: KpiPeriodFacts): string {
+  if (kpi.months.length <= 1) return describeKpiFacts(kpi);
+  if (kpi.outcomeStatus === null) return 'تعذر قراءة تقارير المؤشرات من النظام لهذه الفترة';
+  return kpi.message ?? 'لا توجد قيم مؤشرات داخل الفترة';
 }
 
 /**
