@@ -3,7 +3,8 @@
 //  one assessment through the EXISTING AI provider gateway.
 //
 //  Security: requireAuth + page permission + the SUBJECT-SCOPE guard
-//  (the payload is built only from data the caller may already read).
+//  (the payload is built only from data the caller may already read —
+//  every evidence source is gated by its own page permission).
 //  Rate limit: gateway sliding window per user + feature.
 //  Fallback: when AI is unavailable the DETERMINISTIC advisory drafts
 //  (advisory.ts) are returned with source 'clarification_engine' —
@@ -17,7 +18,7 @@ import {
   assessmentSubjectInScope, getAssessment, loadCriterionResults, loadFindings, loadQuestions, TABLES,
 } from '@/lib/assessment/service';
 import { getAll } from '@/lib/db';
-import { collectEvidenceManifest } from '@/lib/assessment/evidence';
+import { collectEvidenceManifest, sourceAuthorizerFor } from '@/lib/assessment/evidence';
 import { normalizeAssessmentPeriod } from '@/lib/assessment/period';
 import { classifyResponsibilityFromAnswers } from '@/lib/assessment/responsibility';
 import {
@@ -56,13 +57,12 @@ export async function POST(request: NextRequest) {
         .filter((a) => a.assessmentId === assessmentId))(),
     ]);
 
-    // §4 — coverage facts (hrDeductions follows its own gate).
-    const hrGate = await verifyPermission(request, 'hrDeductions', 'view');
+    // §4/§11 — coverage facts, each source gated by its own page permission.
     const manifest = await collectEvidenceManifest({
       level: assessment.level,
       refId: assessment.scope?.refId ?? null,
       period: normalizeAssessmentPeriod(assessment.period, assessment.periodLabel),
-      hrAuthorized: hrGate.allowed,
+      sourceAuthorized: sourceAuthorizerFor(auth),
     }).catch(() => null);
 
     const responsibility = classifyResponsibilityFromAnswers(questions);

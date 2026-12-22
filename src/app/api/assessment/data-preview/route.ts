@@ -8,15 +8,15 @@
 //         · fromMonth · toMonth (custom_range / anchors)
 //
 //  Scope-enforced server-side: requesting an out-of-scope employee
-//  returns 403 before any operational records are read. hrDeductions
-//  evidence carries its OWN authorization gate (ACCESS_DENIED in the
-//  manifest when the caller lacks it — never silently skipped).
+//  returns 403 before any operational records are read. Each source is
+//  additionally gated by its OWN page permission (§11) — an unauthorized
+//  source appears as ACCESS_DENIED in the manifest and is never read.
 // ══════════════════════════════════════════════════════════════
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, verifyPermission } from '@/lib/verify-permission';
 import { authScopeViewer, employeeInScope, resolveEmployeeScopeFromDb } from '@/lib/scope/server';
-import { collectEvidenceManifest, manifestToDataPack, describeCoverage } from '@/lib/assessment/evidence';
+import { collectEvidenceManifest, manifestToDataPack, describeCoverage, sourceAuthorizerFor } from '@/lib/assessment/evidence';
 import {
   resolveAssessmentPeriod, PERIOD_KINDS, isMonthKey, PeriodError, type AssessmentPeriod,
 } from '@/lib/assessment/period';
@@ -81,15 +81,14 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // hrDeductions evidence needs its own authorization (§4 — ACCESS_DENIED
-    // is a status, not a silent skip).
-    const hrGate = await verifyPermission(request, 'hrDeductions', 'view');
-
+    // §11 — every evidence source is gated by its OWN page permission
+    // (ACCESS_DENIED is a status, never a silent skip); the resolver is
+    // built from the already-authenticated caller — pure, no extra reads.
     const manifest = await collectEvidenceManifest({
       level,
       refId,
       period,
-      hrAuthorized: hrGate.allowed,
+      sourceAuthorized: sourceAuthorizerFor(auth),
       now: new Date(),
     });
     const pack = manifestToDataPack(manifest);

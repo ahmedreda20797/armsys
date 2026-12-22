@@ -397,10 +397,11 @@ export async function recomputeAndPersist(assessmentId: string, now: string): Pr
 
 /** Probes built from verified DB facts AND the §4 evidence manifest —
  *  records answer what they can; questions fire only on the genuinely
- *  unknown. `hrAuthorized` comes from the route (server-derived). */
+ *  unknown. `sourceAuthorized` is the server-derived per-source page
+ *  authorization (§11) — FAIL-CLOSED when a route omits it. */
 export async function buildProbes(
   assessment: CorporateAssessment,
-  opts?: { hrAuthorized?: boolean },
+  opts?: { sourceAuthorized?: (pageId: string) => boolean },
 ): Promise<CriterionDataProbe[]> {
   const results = await loadCriterionResults(assessment.id);
   const findings = await loadFindings(assessment.id);
@@ -414,7 +415,7 @@ export async function buildProbes(
     level: assessment.level,
     refId: assessment.scope.refId,
     period: normalizeAssessmentPeriod(assessment.period, assessment.periodLabel),
-    hrAuthorized: opts?.hrAuthorized ?? false,
+    sourceAuthorized: opts?.sourceAuthorized ?? (() => false),
     now: new Date(),
   }).catch(() => null);
 
@@ -480,18 +481,19 @@ export async function generateClarificationWave(
   assessmentId: string,
   actorId: string,
   now: string,
-  opts?: { hrAuthorized?: boolean },
+  opts?: { sourceAuthorized?: (pageId: string) => boolean },
 ): Promise<ClarificationQuestion[]> {
   const assessment = await getAssessment(assessmentId);
   if (!assessment) throw new AssessmentRuleError('التقييم غير موجود.', 'ASSESSMENT_NOT_FOUND');
-  const probes = await buildProbes(assessment, { hrAuthorized: opts?.hrAuthorized ?? false });
+  const sourceAuthorized = opts?.sourceAuthorized ?? (() => false);
+  const probes = await buildProbes(assessment, { sourceAuthorized });
   const probeGaps = detectGaps(probes, assessment.level);
   // §5.A — evidence-driven gaps from the collected manifest.
   const manifest = await collectEvidenceManifest({
     level: assessment.level,
     refId: assessment.scope.refId,
     period: normalizeAssessmentPeriod(assessment.period, assessment.periodLabel),
-    hrAuthorized: opts?.hrAuthorized ?? false,
+    sourceAuthorized,
     now: new Date(now),
   }).catch(() => null);
   const criteria = assessment.frameworkCriteriaSnapshot.map((c) => ({ id: c.id, dimension: c.dimension }));
@@ -537,8 +539,46 @@ export async function generateClarificationWave(
   return created;
 }
 
+// §11 — duplicate-submission guard. The PENDING→ANSWERED status check
+// below already rejects a sequential second answer; this in-process
+// registry closes the CONCURRENT window inside one server instance
+// (two requests both reading PENDING before either writes). Scope: one
+// Node process — separate deployment instances are not coordinated here
+// (documented limitation; the stored status remains the durable rule).
+const answersInFlight = new Set<string>();
+
 /** Answer a clarification question — validated, adaptive, audited. */
 export async function answerClarification(args: {
+  questionId: string;
+  answer: unknown;
+  documentRef?: string;
+  respondentId: string;
+  managerConfirmed: boolean;
+  now: string;
+}): Promise<{
+  question: ClarificationQuestion;
+  followUps: ClarificationQuestion[];
+  voidedIds: string[];
+  /** §6 — advisory attribution classification when the answer carries one. */
+  responsibility: import('./types').ResponsibilityAssessment | null;
+  /** §5.F — criteria whose deterministic result the answer changed. */
+  criteriaChanged: Array<{ criterionId: string; criterionTitle: string; from: string; to: string }>;
+}> {
+  if (answersInFlight.has(args.questionId)) {
+    throw new AssessmentRuleError(
+      'هذه الإجابة قيد الحفظ بالفعل — لا تُرسلها مرتين.',
+      'ANSWER_ALREADY_IN_PROGRESS',
+    );
+  }
+  answersInFlight.add(args.questionId);
+  try {
+    return await answerClarificationOnce(args);
+  } finally {
+    answersInFlight.delete(args.questionId);
+  }
+}
+
+async function answerClarificationOnce(args: {
   questionId: string;
   answer: unknown;
   documentRef?: string;

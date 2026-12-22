@@ -13,7 +13,7 @@ import {
   normalizeAssessment, TABLES,
 } from '@/lib/assessment/service';
 import { buildEmployeeReport, buildProcessReport } from '@/lib/assessment/dashboard';
-import { collectEvidenceManifest, describeCoverage } from '@/lib/assessment/evidence';
+import { collectEvidenceManifest, describeCoverage, sourceAuthorizerFor } from '@/lib/assessment/evidence';
 import { normalizeAssessmentPeriod } from '@/lib/assessment/period';
 import { classifyResponsibilityFromAnswers } from '@/lib/assessment/responsibility';
 import { explainDifference, latestComparableAssessment } from '@/lib/assessment/comparison';
@@ -57,13 +57,12 @@ export async function GET(
 
     // §10 — period details, collection coverage, historical attribution,
     // advisory responsibility, and a compatible-pair comparison.
-    const hrGate = await verifyPermission(request, 'hrDeductions', 'view');
     const [manifest, prior] = await Promise.all([
       collectEvidenceManifest({
         level: assessment.level,
         refId: assessment.scope?.refId ?? null,
         period: normalizeAssessmentPeriod(assessment.period, assessment.periodLabel),
-        hrAuthorized: hrGate.allowed,
+        sourceAuthorized: sourceAuthorizerFor(auth),
       }).catch(() => null),
       (async () => {
         // §10 — only a COMPATIBLE prior run (same subject + framework

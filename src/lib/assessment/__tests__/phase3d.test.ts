@@ -148,9 +148,13 @@ function setEvidenceTables(): void {
  *  observations, which would not be snapshot-verbatim). */
 const PERIOD_OCT_NOV = () => resolveAssessmentPeriod({ kind: 'custom_range', fromMonth: '2026-10', toMonth: '2026-11' });
 
-async function manifestFor(hrAuthorized: boolean): Promise<EvidenceManifest> {
+/** Collect the fixture manifest. `deniedPages` lists the page ids the
+ *  caller may NOT view — every other source-owning page is allowed. */
+async function manifestFor(deniedPages: string[] = []): Promise<EvidenceManifest> {
   return collectEvidenceManifest({
-    level: 'employee', refId: 'emp-1', period: PERIOD_OCT_NOV(), hrAuthorized, now: new Date('2026-12-21T10:00:00.000Z'),
+    level: 'employee', refId: 'emp-1', period: PERIOD_OCT_NOV(),
+    sourceAuthorized: (pageId) => !deniedPages.includes(pageId),
+    now: new Date('2026-12-21T10:00:00.000Z'),
   });
 }
 
@@ -251,7 +255,7 @@ describe('Phase 3D — evidence manifest (statuses, period split, historical att
   });
 
   it('splits linked records into in-period vs outside-period — never conflates absence with exclusion', async () => {
-    const m = await manifestFor(true);
+    const m = await manifestFor();
     const complaints = m.sources.find((s) => s.key === 'complaints')!;
     assert.equal(complaints.status, 'LOADED_WITH_DATA');
     assert.equal(complaints.inPeriodCount, 1);
@@ -264,20 +268,42 @@ describe('Phase 3D — evidence manifest (statuses, period split, historical att
     assert.equal(obs.status, 'LOADED_WITH_DATA');
   });
 
-  it('ACCESS_DENIED is a status, not a silent skip — hrDeductions follow their own authorization gate', async () => {
-    const denied = await manifestFor(false);
+  it('ACCESS_DENIED is a status, not a silent skip — EVERY source follows its own page gate, and unauthorized sources are NEVER read', async () => {
+    // Deny TWO source-owning pages (hrDeductions + complaints): both
+    // report ACCESS_DENIED while everything else collects normally.
+    const denied = await manifestFor(['hrDeductions', 'complaints']);
     const hr = denied.sources.find((s) => s.key === 'hr_deductions')!;
     assert.equal(hr.status, 'ACCESS_DENIED');
     assert.equal(hr.recordCount, 0);
+    assert.match(hr.exclusionReason!, /hrDeductions/, 'the notice names the page that owns the gate');
+    const complaints = denied.sources.find((s) => s.key === 'complaints')!;
+    assert.equal(complaints.status, 'ACCESS_DENIED');
+    const others = denied.sources.filter((s) => !['hr_deductions', 'complaints'].includes(s.key));
+    assert.ok(others.every((s) => s.status !== 'ACCESS_DENIED'), 'unrelated sources are unaffected');
 
-    const allowed = await manifestFor(true);
+    // §11 — an unauthorized source's collector never runs: its records
+    // are NEVER read (fail-closed). The complaints collector is the only
+    // reader of the complaints table with a single-employee subject, so
+    // with it denied, NO getAll/getAllByChildEqualTo call may target it.
+    const support = await import('../../__tests__/m01-test-support');
+    resetTestData();
+    setEvidenceTables();
+    const before = support.calls.filter((c) => c.fn === 'getAllByChildEqualTo' && c.args[0] === 'complaints').length;
+    const beforeGetAll = support.calls.filter((c) => c.fn === 'getAll' && c.args[0] === 'complaints').length;
+    await manifestFor(['complaints']);
+    const after = support.calls.filter((c) => c.fn === 'getAllByChildEqualTo' && c.args[0] === 'complaints').length;
+    const afterGetAll = support.calls.filter((c) => c.fn === 'getAll' && c.args[0] === 'complaints').length;
+    assert.equal(after, before, 'no indexed complaints read occurred');
+    assert.equal(afterGetAll, beforeGetAll, 'no full-table complaints read occurred');
+
+    const allowed = await manifestFor();
     const hrOk = allowed.sources.find((s) => s.key === 'hr_deductions')!;
     assert.equal(hrOk.status, 'LOADED_WITH_DATA');
     assert.equal(hrOk.inPeriodCount, 1);
   });
 
   it('derives deterministic facts: repeated observation categories, CAPA effectiveness gaps, KPI decline', async () => {
-    const m = await manifestFor(true);
+    const m = await manifestFor();
     const obs = m.sources.find((s) => s.key === 'quality_observations')!;
     const repeated = obs.facts!.repeatedCategories as Array<{ name: string; count: number }>;
     assert.equal(repeated[0]!.count, 2, 'the same category twice inside the period');
@@ -295,7 +321,7 @@ describe('Phase 3D — evidence manifest (statuses, period split, historical att
   });
 
   it('recovers historical org context from FROZEN snapshots and reports it; missing snapshots stay honest', async () => {
-    const m = await manifestFor(true);
+    const m = await manifestFor();
     const org = m.sources.find((s) => s.key === 'org_history')!;
     assert.equal(org.status, 'LOADED_WITH_DATA');
     assert.deepEqual((org.facts!.monthsResolved as string[]).sort(), ['2026-10', '2026-11']);
@@ -304,7 +330,7 @@ describe('Phase 3D — evidence manifest (statuses, period split, historical att
 
     // No snapshots at all → the CURRENT-ONLY note, never a fabricated history.
     setTable('monthSnapshots', []);
-    const bare = await manifestFor(true);
+    const bare = await manifestFor();
     const orgBare = bare.sources.find((s) => s.key === 'org_history')!;
     assert.notEqual(orgBare.status, 'LOADED_WITH_DATA');
     assert.equal(bare.historicalAttribution.currentOnly, true);
@@ -312,7 +338,7 @@ describe('Phase 3D — evidence manifest (statuses, period split, historical att
   });
 
   it('emits PRELIMINARY findings from the facts only — clearly labeled, capped, evidence-based', async () => {
-    const m = await manifestFor(true);
+    const m = await manifestFor();
     const keys = m.preliminaryFindings.map((p) => p.key);
     assert.ok(keys.includes('kpi_decline'), 'KPI decline → preliminary weakness');
     assert.ok(keys.includes('repeated_observation_category'));
@@ -329,7 +355,7 @@ describe('Phase 3D — evidence manifest (statuses, period split, historical att
   it('NOT_APPLICABLE carries documented reasons; coverage counts every disposition; failures never masquerade as empty', async () => {
     setTable('employees', EMPLOYEES);
     const dept = await collectEvidenceManifest({
-      level: 'department', refId: 'dept-cs', period: PERIOD_OCT_NOV(), hrAuthorized: true, now: new Date('2026-12-21T10:00:00.000Z'),
+      level: 'department', refId: 'dept-cs', period: PERIOD_OCT_NOV(), sourceAuthorized: () => true, now: new Date('2026-12-21T10:00:00.000Z'),
     });
     const kpi = dept.sources.find((s) => s.key === 'kpi')!;
     assert.equal(kpi.status, 'NOT_APPLICABLE');
@@ -338,7 +364,7 @@ describe('Phase 3D — evidence manifest (statuses, period split, historical att
     assert.equal(jd.status, 'NOT_APPLICABLE');
 
     // Employee level: job descriptions have NO repository — honestly NOT_AVAILABLE.
-    const emp = await manifestFor(true);
+    const emp = await manifestFor();
     const empJd = emp.sources.find((s) => s.key === 'job_description')!;
     assert.equal(empJd.status, 'NOT_AVAILABLE');
     assert.match(empJd.exclusionReason!, /لا يوجد مستودع أوصاف وظيفية/);
@@ -386,7 +412,7 @@ describe('Phase 3D — evidence-driven clarification intelligence', () => {
   });
 
   it('generates gaps FROM the collected evidence — each citing its evidence summary and record basis', async () => {
-    const m = await manifestFor(true);
+    const m = await manifestFor();
     const criteria = [
       { id: 'c-perf', dimension: 'performance' as const },
       { id: 'c-proc', dimension: 'process_quality' as const },
@@ -413,7 +439,7 @@ describe('Phase 3D — evidence-driven clarification intelligence', () => {
     setTable('monthSnapshots', [
       { id: '2026-10', status: 'closed', monthKey: '2026-10', employeeScores: { 'emp-1': employeeScoreEntry(60) }, kpiResults: { 'emp-1': { ...kpiEntry(60), period: '2026-10' } } },
     ]);
-    const m = await manifestFor(true);
+    const m = await manifestFor();
     const gaps = detectEvidenceGaps(m, [{ id: 'c-perf', dimension: 'performance' }]);
     const missing = gaps.find((g) => g.gapKind === 'kpi_missing_months');
     assert.ok(missing, 'November has no stored KPI value → disclosed, asked');
@@ -510,7 +536,7 @@ describe('Phase 3D — responsibility & causality classification', () => {
   it('evidence-only hypotheses point at the PROCESS — never at the person', async () => {
     resetTestData();
     setEvidenceTables();
-    const m = await manifestFor(true);
+    const m = await manifestFor();
     const h = classifyResponsibilityHypothesis(m)!;
     assert.equal(h.classification, 'PROCESS_RELATED');
     assert.match(h.rationale, /فرضية/);
@@ -676,6 +702,89 @@ describe('Phase 3D — routes: period persistence, answer impact, ai-advisory se
     assert.equal(body.status, 'in_review');
   });
 
+  it('§11 — an APPROVED assessment is a finalized snapshot: evaluation ops are refused, pending answers refused, the plan lifecycle continues', async () => {
+    setTable('monthSnapshots', []);
+    setTable('qualityObservations', []);
+    const frameworkId = await createClarificationFramework();
+    const created = await assessments.POST!(req('POST', 'http://localhost/api/assessment', {
+      frameworkId, title: 'معتمد', level: 'employee', subjectRefId: 'emp-1',
+      period: { kind: 'month', fromMonth: '2026-12' },
+    }, t.adminToken));
+    const { assessment } = await created.json() as { assessment: CorporateAssessment };
+    const wave = await detail.PUT!(req('PUT', `http://localhost/api/assessment/${assessment.id}`, { op: 'generate_clarifications' }, t.adminToken), ctxFor(assessment.id));
+    const { questions } = await wave.json() as { questions: ClarificationQuestion[] };
+    const bundle0 = await (await detail.GET!(req('GET', `http://localhost/api/assessment/${assessment.id}`, undefined, t.adminToken), ctxFor(assessment.id))).json() as { results: Array<{ id: string; dataState: string; band: number | null }> };
+
+    await detail.PUT!(req('PUT', `http://localhost/api/assessment/${assessment.id}`, { op: 'finalize' }, t.adminToken), ctxFor(assessment.id));
+    const approved = await detail.PUT!(req('PUT', `http://localhost/api/assessment/${assessment.id}`, { op: 'approve' }, t.adminToken), ctxFor(assessment.id));
+    assert.equal(approved.status, 200);
+
+    // Every evaluation-content op is refused with a stable error key…
+    for (const op of ['score_band', 'auto_evaluate', 'mark_na', 'approve_na', 'add_finding', 'generate_clarifications', 'finalize']) {
+      const res = await detail.PUT!(req('PUT', `http://localhost/api/assessment/${assessment.id}`, {
+        op, criterionResultId: bundle0.results[0]!.id, band: 3, justification: 'محاولة تعديل بعد الاعتماد للاختبار',
+      }, t.adminToken), ctxFor(assessment.id));
+      assert.equal(res.status, 409, `op ${op} must be refused on an approved run`);
+      const body = await res.json() as { errorKey?: string };
+      assert.equal(body.errorKey, 'ASSESSMENT_FINALIZED', `op ${op} carries the stable error key`);
+    }
+    // …including a NEW answer to a still-pending question.
+    const pending = questions.find((q) => q.status === 'PENDING')!;
+    const lateAnswer = await clarifications.PUT!(req('PUT', `http://localhost/api/assessment/clarifications/${pending.id}`, { answer: 'yes' }, t.adminToken), ctxFor(pending.id));
+    assert.equal(lateAnswer.status, 409);
+    assert.equal((await lateAnswer.json() as { errorKey?: string }).errorKey, 'ASSESSMENT_FINALIZED');
+
+    // …while the improvement-plan lifecycle deliberately continues.
+    const plan = await detail.PUT!(req('PUT', `http://localhost/api/assessment/${assessment.id}`, { op: 'generate_plan', cadence: 'weekly' }, t.adminToken), ctxFor(assessment.id));
+    assert.equal(plan.status, 201, 'plans execute after approval — not blocked');
+
+    // The snapshot content is untouched by all the refused attempts.
+    const bundle = await (await detail.GET!(req('GET', `http://localhost/api/assessment/${assessment.id}`, undefined, t.adminToken), ctxFor(assessment.id))).json() as {
+      results: Array<{ id: string; dataState: string; band: number | null }>;
+      questions: Array<{ id: string; status: string }>;
+    };
+    assert.deepEqual(
+      bundle.results.map((r) => `${r.dataState}:${r.band}`),
+      bundle0.results.map((r) => `${r.dataState}:${r.band}`),
+      'results unchanged',
+    );
+    assert.ok(bundle.questions.find((q) => q.id === pending.id)!.status === 'PENDING', 'the pending question stays pending');
+  });
+
+  it('§11 — concurrent duplicate answer submissions: exactly ONE wins, the other is rejected in-flight', async () => {
+    setTable('monthSnapshots', []);
+    setTable('qualityObservations', []);
+    const frameworkId = await createClarificationFramework();
+    const created = await assessments.POST!(req('POST', 'http://localhost/api/assessment', {
+      frameworkId, title: 'ازدواج الإجابات', level: 'employee', subjectRefId: 'emp-1',
+      period: { kind: 'month', fromMonth: '2026-12' },
+    }, t.adminToken));
+    const { assessment } = await created.json() as { assessment: CorporateAssessment };
+    const wave = await detail.PUT!(req('PUT', `http://localhost/api/assessment/${assessment.id}`, { op: 'generate_clarifications' }, t.adminToken), ctxFor(assessment.id));
+    const { questions } = await wave.json() as { questions: ClarificationQuestion[] };
+    const target = questions.find((q) => q.gapKind === 'missing_approved_target')!;
+    assert.ok(target);
+
+    // The SERVICE-level guard (same status rule covers sequential dupes;
+    // this closes the concurrent window in one server instance).
+    const { answerClarification } = await import('../service');
+    const [first, second] = await Promise.allSettled([
+      answerClarification({ questionId: target.id, answer: 'yes', respondentId: 'u-admin', managerConfirmed: false, now: new Date().toISOString() }),
+      answerClarification({ questionId: target.id, answer: 'yes', respondentId: 'u-admin', managerConfirmed: false, now: new Date().toISOString() }),
+    ]);
+    const winners = [first, second].filter((r) => r.status === 'fulfilled');
+    const losers = [first, second].filter((r) => r.status === 'rejected');
+    assert.equal(winners.length, 1, 'exactly one submission wins');
+    assert.equal(losers.length, 1);
+    const err = (losers[0] as PromiseRejectedResult).reason as Error & { errorKey?: string };
+    assert.equal(err.errorKey, 'ANSWER_ALREADY_IN_PROGRESS');
+    // The stored record is answered exactly once with a single label.
+    const reloaded = await (await detail.GET!(req('GET', `http://localhost/api/assessment/${assessment.id}`, undefined, t.adminToken), ctxFor(assessment.id))).json() as { questions: Array<{ id: string; status: string; respondentId: string | null }> };
+    const stored = reloaded.questions.find((q) => q.id === target.id)!;
+    assert.equal(stored.status, 'ANSWERED');
+    assert.equal(stored.respondentId, 'u-admin');
+  });
+
   it('data-preview returns the manifest + preliminary findings + coverage; invalid custom ranges 400', async () => {
     const ok = await preview.GET!(req('GET', 'http://localhost/api/assessment/data-preview?level=employee&refId=emp-1&kind=custom_range&fromMonth=2026-10&toMonth=2026-11', undefined, t.adminToken));
     assert.equal(ok.status, 200);
@@ -768,7 +877,13 @@ describe('Phase 3D — static contracts', () => {
     const previewRoute = src('src/app/api/assessment/data-preview/route.ts');
     assert.match(previewRoute, /collectEvidenceManifest/);
     assert.match(previewRoute, /employeeInScope/, 'scope enforced before any operational read');
-    assert.match(previewRoute, /hrDeductions/, 'hrDeductions carries its own authorization gate');
+    assert.match(previewRoute, /sourceAuthorizerFor/, 'per-source page authorization is server-derived');
+
+    const evidenceModule = src('src/lib/assessment/evidence.ts');
+    assert.match(evidenceModule, /hr_deductions: 'hrDeductions'/, 'hrDeductions carries its own page gate');
+    assert.match(evidenceModule, /ACCESS_DENIED/, 'denied sources are a status, never silent');
+    assert.match(evidenceModule, /COLLECTION_FAILED/, 'failed reads are a status');
+    assert.doesNotMatch(evidenceModule, /from '@\/lib\/ai/, 'the evidence layer never imports the AI layer');
 
     const advisoryRoute = src('src/app/api/assessment/ai-advisory/route.ts');
     assert.match(advisoryRoute, /assessmentSubjectInScope/, 'the AI payload is built only in-scope');
@@ -779,8 +894,7 @@ describe('Phase 3D — static contracts', () => {
     assert.match(advisoryModule, /writeAIAudit/, 'every attempt is audited');
     assert.match(advisoryModule, /scanOutputForSecrets/, 'output secret scan applies');
 
-    const evidenceModule = src('src/lib/assessment/evidence.ts');
-    assert.match(evidenceModule, /COLLECTION_FAILED/, 'failed reads are a status');
-    assert.doesNotMatch(evidenceModule, /from '@\/lib\/ai/, 'the evidence layer never imports the AI layer');
+    const detailRoute = src('src/app/api/assessment/[id]/route.ts');
+    assert.match(detailRoute, /ASSESSMENT_FINALIZED/, 'approved assessments refuse evaluation ops');
   });
 });

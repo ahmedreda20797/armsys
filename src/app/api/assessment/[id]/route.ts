@@ -12,6 +12,7 @@ import { requireAuth, verifyPermission } from '@/lib/verify-permission';
 import { pushHistory, stripUndefined } from '@/lib/standards/service';
 import { classifyResponsibilityFromAnswers } from '@/lib/assessment/responsibility';
 import { explainDifference, latestComparableAssessment } from '@/lib/assessment/comparison';
+import { sourceAuthorizerFor } from '@/lib/assessment/evidence';
 import {
   AssessmentRuleError, assessmentSubjectInScope, autoEvaluateCriterion, createFinding,
   evidenceStatusMap, generateClarificationWave, generatePlanFromFindings, getAssessment,
@@ -22,6 +23,13 @@ import type {
   AssessmentCriterionResult, AssessmentFinding, CorporateAssessment,
   CriterionDataState,
 } from '@/lib/assessment/types';
+
+/** Ops that rewrite an assessment's evaluation content — refused on an
+ *  approved (finalized) run. `generate_plan` is deliberately absent. */
+const FINALIZED_READONLY_OPS: ReadonlySet<string> = new Set([
+  'score_band', 'auto_evaluate', 'mark_na', 'approve_na',
+  'add_finding', 'generate_clarifications', 'finalize',
+]);
 
 export async function GET(
   request: NextRequest,
@@ -94,6 +102,19 @@ export async function PUT(
     const subjectAllowed = await assessmentSubjectInScope({ auth, assessment, approveAllowed: subjectGate.allowed });
     if (!subjectAllowed) return NextResponse.json({ error: 'التقييم خارج نطاق صلاحياتك' }, { status: 403 });
     const op = String(body.op ?? '');
+
+    // §11 — an APPROVED assessment is a FINALIZED snapshot: the ops that
+    // alter its evaluation content are refused (historical comparison
+    // reads it as it was). The improvement-plan lifecycle deliberately
+    // continues after approval — plans execute afterwards — so
+    // generate_plan stays available. Checked AFTER the scope guard so an
+    // out-of-scope caller learns nothing about the run's state.
+    if (assessment.status === 'approved' && FINALIZED_READONLY_OPS.has(op)) {
+      return NextResponse.json({
+        error: 'التقييم معتمد ولا تُعدَّل نتائجه — أنشئ تقييماً جديداً للمقارنة التاريخية.',
+        errorKey: 'ASSESSMENT_FINALIZED',
+      }, { status: 409 });
+    }
 
     // ── op: score_band — manual band with justification (§7.1) ──
     if (op === 'score_band') {
@@ -226,10 +247,11 @@ export async function PUT(
     if (op === 'generate_clarifications') {
       const gate = await verifyPermission(request, 'corporateAssessment', 'update');
       if (!gate.allowed) return NextResponse.json({ error: gate.error }, { status: 403 });
-      // §4 — hrDeductions evidence follows ITS OWN authorization gate;
+      // §4/§11 — every evidence source follows its OWN page permission;
       // without it the manifest reports ACCESS_DENIED (never silent).
-      const hrGate = await verifyPermission(request, 'hrDeductions', 'view');
-      const created = await generateClarificationWave(id, auth.userId, now, { hrAuthorized: hrGate.allowed });
+      const created = await generateClarificationWave(id, auth.userId, now, {
+        sourceAuthorized: sourceAuthorizerFor(auth),
+      });
       return NextResponse.json({ questions: created, created: created.length }, { status: 201 });
     }
 

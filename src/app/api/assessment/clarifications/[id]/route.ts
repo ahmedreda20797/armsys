@@ -8,7 +8,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getById } from '@/lib/db';
 import { requireAuth, verifyPermission } from '@/lib/verify-permission';
-import { assessmentIdsInSubjectScope, answerClarification, TABLES } from '@/lib/assessment/service';
+import {
+  assessmentIdsInSubjectScope, answerClarification, getAssessment, TABLES,
+} from '@/lib/assessment/service';
 import { AssessmentRuleError } from '@/lib/assessment/planning';
 import type { ClarificationQuestion } from '@/lib/assessment/types';
 
@@ -35,6 +37,15 @@ export async function PUT(
       const allowedIds = await assessmentIdsInSubjectScope([question.assessmentId], auth, approveGate.allowed);
       if (!allowedIds.has(question.assessmentId)) {
         return NextResponse.json({ error: 'السؤال يخص تقييماً خارج نطاق صلاحياتك' }, { status: 403 });
+      }
+      // §11 — an approved (finalized) assessment no longer accepts
+      // answers: an answer would recalculate its criteria.
+      const assessment = await getAssessment(question.assessmentId);
+      if (assessment?.status === 'approved') {
+        return NextResponse.json({
+          error: 'التقييم معتمد ولا يقبل إجابات جديدة — الأسئلة المعلقة تبقى معلقة كما كانت.',
+          errorKey: 'ASSESSMENT_FINALIZED',
+        }, { status: 409 });
       }
     }
 

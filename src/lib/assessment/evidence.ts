@@ -29,6 +29,7 @@
 // ══════════════════════════════════════════════════════════════
 
 import { getAll, getAllByChildEqualTo, TTL } from '@/lib/db';
+import { authorize, type AuthenticatedCaller } from '@/lib/verify-permission';
 import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
 import { isOverdueCAPA, isTerminalCAPA } from '@/lib/metrics';
 import {
@@ -873,6 +874,16 @@ export const EVIDENCE_SOURCE_LABEL_AR: Record<string, string> = {
   job_description: 'الوصف الوظيفي المعتمد',
   standards_compliance: 'تقييمات الامتثال (معايير الجودة)',
 };
+
+/**
+ * §11 — build the per-source authorization resolver from the
+ * ALREADY-authenticated caller. `authorize` is PURE over the loaded
+ * effective permission map (no database reads), so one resolver can be
+ * evaluated per source without cost. Never built from client input.
+ */
+export function sourceAuthorizerFor(caller: AuthenticatedCaller): (pageId: string) => boolean {
+  return (pageId: string) => authorize(caller, { page: pageId, action: 'view' }).allowed;
+}
 
 export interface CollectEvidenceManifestInput {
   level: AssessmentLevel;
