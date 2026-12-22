@@ -49,7 +49,9 @@ import {
   CalendarDays,
   Upload,
   FileSpreadsheet,
+  Share2,
 } from 'lucide-react';
+import { openShareDialog } from '@/components/sharing/share-dialog-store';
 import { SmartActionMenu } from '@/components/shared/SmartActionMenu';
 import { EmployeeSearchInput } from '@/components/shared/EmployeeSearchInput';
 import type { RequestRecord, Employee } from '@/types';
@@ -495,9 +497,11 @@ export default function RequestsPage() {
                             </div>
                             {/* Action buttons */}
                             <div className="flex items-center gap-2 flex-shrink-0">
-                              {/* §2 — SmartActionMenu (approve/reject stay primary) */}
+                              {/* §2 — SmartActionMenu (approve/reject stay primary).
+                                  §SHARING — «مشاركة» renders for every viewer. */}
                               <SmartActionMenu
                                 actions={[
+                                  { key: 'share', label: translateUIText('مشاركة', locale), icon: <Share2 className="size-3.5" />, onSelect: () => openShareDialog({ entity: 'requests', id: req.id }, req.type || null) },
                                   { key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3.5" />, onSelect: () => openEditDialog(req), hidden: !canUpdate },
                                   { key: 'delete', label: translateUIText('حذف', locale), icon: <Trash2 className="size-3.5" />, destructive: true, onSelect: () => setDeletingId(req.id), hidden: !canDelete },
                                 ]}
@@ -557,9 +561,8 @@ export default function RequestsPage() {
                       <TableHead className="text-slate-400 text-xs font-semibold py-3 px-3"><T>التاريخ</T></TableHead>
                       <TableHead className="text-slate-400 text-xs font-semibold py-3 px-3"><T>السبب</T></TableHead>
                       <TableHead className="text-slate-400 text-xs font-semibold py-3 px-3"><T>الحالة</T></TableHead>
-                      {(canUpdate || canDelete) && (
-                        <TableHead className="text-slate-400 text-xs font-semibold py-3 px-3 text-center"><T>إجراءات</T></TableHead>
-                      )}
+                      {/* §SHARING — the actions column is always present. */}
+                      <TableHead className="text-slate-400 text-xs font-semibold py-3 px-3 text-center"><T>إجراءات</T></TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -590,19 +593,19 @@ export default function RequestsPage() {
                             {getStatusBadge(req.status)}
                           </div>
                         </TableCell>
-                        {(canUpdate || canDelete) && (
-                          <TableCell className="py-3 px-3">
-                            <div className="flex items-center justify-center gap-1">
-                              <SmartActionMenu
-                                size="sm"
-                                actions={[
-                                  { key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3" />, onSelect: () => openEditDialog(req), hidden: !canUpdate },
-                                  { key: 'delete', label: translateUIText('حذف', locale), icon: <Trash2 className="size-3" />, destructive: true, onSelect: () => setDeletingId(req.id), hidden: !canDelete },
-                                ]}
-                              />
-                            </div>
-                          </TableCell>
-                        )}
+                        {/* §SHARING — always present (share is viewer-level). */}
+                        <TableCell className="py-3 px-3">
+                          <div className="flex items-center justify-center gap-1">
+                            <SmartActionMenu
+                              size="sm"
+                              actions={[
+                                { key: 'share', label: translateUIText('مشاركة', locale), icon: <Share2 className="size-3" />, onSelect: () => openShareDialog({ entity: 'requests', id: req.id }, req.type || null) },
+                                { key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3" />, onSelect: () => openEditDialog(req), hidden: !canUpdate },
+                                { key: 'delete', label: translateUIText('حذف', locale), icon: <Trash2 className="size-3" />, destructive: true, onSelect: () => setDeletingId(req.id), hidden: !canDelete },
+                              ]}
+                            />
+                          </div>
+                        </TableCell>
                       </TableRow>
                     ))}
                   </TableBody>

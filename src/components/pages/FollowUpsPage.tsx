@@ -47,8 +47,9 @@ import { BarChart3,
   ArrowUpCircle, ArrowDownCircle, ShieldAlert, Ban, Bell,
   ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Filter, Eye, FileText,
   TrendingUp, AlertOctagon, LayoutList, Table2,
-  ExternalLink,
+  ExternalLink, Share2,
 } from 'lucide-react';
+import { openShareDialog } from '@/components/sharing/share-dialog-store';
 import type { FollowUp, Employee } from '@/types';
 import { useLanguage } from '@/lib/i18n/language-context';
 import { T } from '@/lib/i18n/T';
@@ -778,6 +779,13 @@ export default function FollowUpsPage() {
       label: translateUIText('عرض التفاصيل', locale),
       icon: <Eye className="size-3.5" />,
       onSelect: () => setViewingItem(item),
+    },
+    // §SHARING — available to every viewer (a share is a reference).
+    {
+      key: 'share',
+      label: translateUIText('مشاركة', locale),
+      icon: <Share2 className="size-3.5" />,
+      onSelect: () => openShareDialog({ entity: 'followUps', id: item.id }, item.subject || null),
     },
     ...(canUpdate
       ? [{

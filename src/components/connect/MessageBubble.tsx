@@ -17,6 +17,9 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { initialsOf } from './ConversationList';
+import { SharedRecordCard } from './SharedRecordCard';
+import { isNeutralShareBody } from '@/lib/sharing/share-entities';
+import type { SharedCardsResult } from '@/hooks/use-shared-record-cards';
 import type { ConversationView, MessageView } from '@/lib/connect/types';
 
 const REFERENCE_LABELS: Record<string, string> = {
@@ -47,6 +50,8 @@ export interface MessageBubbleProps {
   onDelete: (message: MessageView) => void;
   onTogglePin: (message: MessageView, pinned: boolean) => void;
   highlight?: boolean;
+  /** §SHARING — per-viewer card resolutions for the visible thread. */
+  sharedCards?: SharedCardsResult;
 }
 
 export function MessageBubble({
@@ -67,6 +72,7 @@ export function MessageBubble({
   onDelete,
   onTogglePin,
   highlight = false,
+  sharedCards,
 }: MessageBubbleProps) {
   const deleted = Boolean(message.deletedAt);
 
@@ -116,6 +122,26 @@ export function MessageBubble({
             <p className={`text-sm italic ${isOwn ? 'text-emerald-100/80' : 'text-slate-400'}`}>
               تم حذف هذه الرسالة
             </p>
+          ) : message.share && sharedCards ? (
+            <>
+              {/* §SHARING — the optional personal note (secondary), then
+                  the per-viewer record card (the message's main content).
+                  The type-only neutral body is NOT rendered: the card
+                  header already carries the record type. */}
+              {message.body && message.body.trim().length > 0
+                && !isNeutralShareBody(message.body, message.share.entity)
+                && (
+                <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
+                  {message.body}
+                  {message.editedAt && (
+                    <span className={`text-[10px] mr-1.5 ${isOwn ? 'text-emerald-200/80' : 'text-slate-500'}`}>
+                      (معدّلة)
+                    </span>
+                  )}
+                </p>
+              )}
+              <SharedRecordCard ref_={message.share} cards={sharedCards} />
+            </>
           ) : (
             <>
               <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">

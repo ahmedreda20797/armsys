@@ -13,6 +13,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { EmployeeSearchInput } from '@/components/shared/EmployeeSearchInput';
 import { EmployeeLink } from '@/components/shared/EmployeeLink';
 import { UserSearchInput } from '@/components/shared/UserSearchInput';
+import { ShareRecordButton } from '@/components/sharing/ShareRecordButton';
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
@@ -425,8 +426,16 @@ export default function CAPADetailPage({ capaId, onBack }: CAPADetailPageProps) 
           </div>
         </div>
 
-        {/* Actions */}
+        {/* Actions. §SHARING — available to every viewer of the case
+            (a share is a reference, never a grant). */}
         <div className="flex items-center gap-2">
+          <ShareRecordButton
+            share={{ entity: 'capaCases', id: capa.id }}
+            label={capa.title || capa.capaId || null}
+            size="sm"
+            className="h-8 px-2 text-slate-400 hover:text-emerald-300"
+            ariaLabel="مشاركة الحالة"
+          />
           {canUpdate && (
             <Select value={capa.status} onValueChange={handleStatusChange}>
               <SelectTrigger className="bg-slate-800 border-slate-600 text-white h-8 text-xs w-40">

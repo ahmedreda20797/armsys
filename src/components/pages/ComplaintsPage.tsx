@@ -71,7 +71,8 @@ import { SmartActionMenu, type SmartAction } from '@/components/shared/SmartActi
 import type { OverflowMenuItem } from '@/components/shared/OverflowMenu';
 import { InlineFormPanel } from '@/components/shared/InlineFormPanel';
 import { useMarkState, useFavoriteToggleAction, usePinToggleAction } from '@/components/shared/NavigationMarks';
-import { Star, Pin as PinIcon } from 'lucide-react';
+import { Star, Pin as PinIcon, Share2 } from 'lucide-react';
+import { openShareDialog } from '@/components/sharing/share-dialog-store';
 import {
   ComplaintInlineForm,
   CAPAInlineForm,
@@ -1120,6 +1121,13 @@ function ComplaintCardActions({
   if (canUpdate) {
     items.push({ key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3.5" />, onSelect: onEdit });
   }
+  // §SHARING — available to every viewer (a share is a reference).
+  items.push({
+    key: 'share',
+    label: translateUIText('مشاركة', locale),
+    icon: <Share2 className="size-3.5" />,
+    onSelect: () => openShareDialog({ entity: 'complaints', id: complaint.id }, complaint.customerName || null),
+  });
   items.push(
     {
       key: 'favorite',

@@ -50,7 +50,9 @@ import { Archive,
   ClipboardCheck,
   Clock,
   XCircle,
+  Share2,
 } from 'lucide-react';
+import { openShareDialog } from '@/components/sharing/share-dialog-store';
 import { EmployeeSearchInput } from '@/components/shared/EmployeeSearchInput';
 import type { QualityDeduction, Employee } from '@/types';
 import {
@@ -1123,20 +1125,23 @@ export default function QualityPage() {
 
                                 {/* §6/§2 — actions consolidated into the shared
                                     SmartActionMenu (icon fan with tooltips);
-                                    copy stays visible as the primary action. */}
-                                {(canUpdate || canDelete) && (
-                                  <div className="flex-shrink-0">
-                                    <SmartActionMenu
+                                    copy stays visible as the primary action.
+                                    §SHARING — «مشاركة» is available to every
+                                    VIEWER of the record (a share is a
+                                    reference, never a grant), so the menu
+                                    renders for read-level users too. */}
+                                <div className="flex-shrink-0">
+                                  <SmartActionMenu
                                       size="sm"
                                       label={translateUIText('إجراءات الخصم', locale)}
                                       actions={[
+                                        { key: 'share', label: translateUIText('مشاركة', locale), icon: <Share2 className="size-3.5" />, onSelect: () => openShareDialog({ entity: 'qualityDeductions', id: d.id }, d.description || null) },
                                         { key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3.5" />, onSelect: () => openEdit(d), hidden: !canUpdate },
                                         { key: 'archive', label: translateUIText(d.archived ? 'استعادة من الأرشيف' : 'أرشفة', locale), icon: <Archive className="size-3.5" />, onSelect: () => (d.archived ? void handleArchive(d.id, false) : setArchivingId(d.id)), hidden: !canUpdate },
                                         { key: 'delete', label: translateUIText('حذف', locale), icon: <Trash2 className="size-3.5" />, destructive: true, onSelect: () => setDeletingId(d.id), hidden: !canDelete },
                                       ]}
                                     />
-                                  </div>
-                                )}
+                                </div>
 
                                 {/* Copy to Clipboard */}
                                 <button

@@ -21,6 +21,7 @@ import type {
   MessageView,
 } from '@/lib/connect/types';
 import { MessageBubble } from './MessageBubble';
+import { useSharedRecordCards, type SharedCardsResult } from '@/hooks/use-shared-record-cards';
 
 export interface MessageThreadProps {
   conversation: ConversationView | null;
@@ -125,6 +126,15 @@ export function MessageThread({
 
   const canManage = conversation?.myRole === 'owner' || conversation?.myRole === 'admin';
   const isDirect = conversation?.type === 'direct';
+
+  // ── §SHARING — per-viewer cards for the visible shared-record
+  // messages (ONE batched resolve per visible ref set; restricted
+  // refs resolve to a neutral card server-side). ──
+  const shareRefs = useMemo(
+    () => messages.flatMap((m) => (m.share ? [m.share] : [])),
+    [messages],
+  );
+  const sharedCards = useSharedRecordCards(shareRefs);
 
   if (!conversation) {
     return (
@@ -240,6 +250,7 @@ export function MessageThread({
                     onDelete={onDelete}
                     onTogglePin={onTogglePin}
                     highlight={jumpToMessageId === message.id}
+                    sharedCards={sharedCards}
                   />
                 </div>
               );

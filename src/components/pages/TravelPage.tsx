@@ -82,7 +82,9 @@ import {
   ChevronsLeft,
   ChevronsRight,
   MessageSquareWarning,
+  Share2,
 } from 'lucide-react';
+import { openShareDialog } from '@/components/sharing/share-dialog-store';
 import type { TravelDeal, Employee, BookingItem, BookingServiceType } from '@/types';
 // §BOOKING-ITEMS — canonical dynamic booking model + legacy normalization.
 import {
@@ -528,18 +530,19 @@ const TripCard = memo(function TripCard({
                   (complaints:create). Actions the caller lacks are
                   hidden declaratively; the menu itself renders when at
                   least one action exists. Enforcement stays server-side. */}
-              {(canEdit || canComplaint) && (
-                <div onClick={(e) => e.stopPropagation()}>
-                  <SmartActionMenu
-                    actions={[
-                      { key: 'complaint', label: translateUIText('تبليغ عن مشكلة / شكوى', locale), icon: <MessageSquareWarning className="size-3.5" />, hidden: !canComplaint, onSelect: () => onReportComplaint(trip) },
-                      { key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3.5" />, hidden: !canEdit, separatorBefore: !canComplaint, onSelect: () => onEdit(trip) },
-                      { key: 'delete', label: translateUIText('حذف', locale), icon: <Trash2 className="size-3.5" />, hidden: !canEdit, destructive: true, separatorBefore: true, onSelect: () => onDelete(trip.id) },
-                    ]}
-                    label={translateUIText('إجراءات الرحلة', locale)}
-                  />
-                </div>
-              )}
+              {/* §SHARING — the menu always renders («مشاركة» is
+                  viewer-level); the caller-gated actions stay declarative. */}
+              <div onClick={(e) => e.stopPropagation()}>
+                <SmartActionMenu
+                  actions={[
+                    { key: 'share', label: translateUIText('مشاركة', locale), icon: <Share2 className="size-3.5" />, onSelect: () => openShareDialog({ entity: 'travelDeals', id: trip.id }, trip.destination || null) },
+                    { key: 'complaint', label: translateUIText('تبليغ عن مشكلة / شكوى', locale), icon: <MessageSquareWarning className="size-3.5" />, hidden: !canComplaint, onSelect: () => onReportComplaint(trip) },
+                    { key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3.5" />, hidden: !canEdit, separatorBefore: !canComplaint, onSelect: () => onEdit(trip) },
+                    { key: 'delete', label: translateUIText('حذف', locale), icon: <Trash2 className="size-3.5" />, hidden: !canEdit, destructive: true, separatorBefore: true, onSelect: () => onDelete(trip.id) },
+                  ]}
+                  label={translateUIText('إجراءات الرحلة', locale)}
+                />
+              </div>
               <motion.div animate={{ rotate: isExpanded ? 180 : 0 }} transition={{ duration: 0.2 }} className="text-slate-500">
                 <ChevronDown className="size-4" />
               </motion.div>
@@ -1482,17 +1485,17 @@ export default function TravelPage() {
                         )}
                       </TableCell>
                       <TableCell><StatusBadge status={trip.status} /></TableCell>
-                      {(canUpdate || canDelete) && (
-                        <TableCell>
-                          <SmartActionMenu
+                      {/* §SHARING — always present (share is viewer-level). */}
+                      <TableCell>
+                        <SmartActionMenu
   actions={[
+    { key: 'share', label: translateUIText('مشاركة', locale), icon: <Share2 className="size-3.5" />, onSelect: () => openShareDialog({ entity: 'travelDeals', id: trip.id }, trip.destination || null) },
     ...(canUpdate ? [{ key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3.5" />, onSelect: () => openEdit(trip) }] : []),
     ...(canDelete ? [{ key: 'delete', label: translateUIText('حذف', locale), icon: <Trash2 className="size-3.5" />, destructive: true, separatorBefore: true, onSelect: () => setDeletingId(trip.id) }] : []),
   ]}
   label={translateUIText('إجراءات الرحلة', locale)}
 />
-                        </TableCell>
-                      )}
+                      </TableCell>
                     </TableRow>
                   ))}
                 </TableBody>

@@ -13,6 +13,12 @@
 //  rollout adds filtering without a data migration.
 // ══════════════════════════════════════════════════════════════
 
+import type { SharedRecordRef } from '@/lib/sharing/types';
+
+// §SHARING — re-export so Connect consumers import the pointer type
+// from the Connect contracts (the sharing module owns the definition).
+export type { SharedRecordRef };
+
 // ─── Conversation ──────────────────────────────────────────────
 
 export type ConversationType = 'direct' | 'group' | 'department';
@@ -74,6 +80,17 @@ export interface MessageReference {
   title: string | null;
 }
 
+/**
+ * §SHARING — Universal Sharing & Internal Forwarding. The stored
+ * reference of a shared-record message: a POINTER to the original
+ * record (entity type + id from the lib/sharing registry) and NOTHING
+ * else — never a title, description or preview. The card a viewer
+ * sees is computed SERVER-SIDE for THAT viewer at read time
+ * (POST /api/share/resolve); a viewer without access gets a neutral
+ * restricted state. Sharing never grants access.
+ */
+export type MessageShareRef = SharedRecordRef;
+
 /** Persisted message — RTDB path connect/conversations/{id}/messages/{pushKey}. */
 export interface MessageRecord {
   id: string;
@@ -89,6 +106,12 @@ export interface MessageRecord {
   mentions: string[] | null;
   /** Internal record links (existence-validated). */
   references: MessageReference[] | null;
+  /**
+   * §SHARING — the forwarded shared-record pointer (entity + id only,
+   * sender-authorized at send time, per-viewer-authorized at read
+   * time). Null on ordinary messages.
+   */
+  share: SharedRecordRef | null;
   editedAt: string | null;
   deletedAt: string | null;
   deletedBy: string | null;
@@ -201,6 +224,8 @@ export interface MessageView {
   replyPreview: { id: string; senderName: string | null; excerpt: string } | null;
   mentions: string[] | null;
   references: MessageReference[] | null;
+  /** §SHARING — per-message pointer; the card is resolved per viewer. */
+  share: SharedRecordRef | null;
   editedAt: string | null;
   deletedAt: string | null;
   createdAt: string;

@@ -209,6 +209,7 @@ export function useSendMessage(conversationId: string) {
             replyPreview: null,
             mentions: vars.mentions,
             references: null,
+            share: null,
             editedAt: null,
             deletedAt: null,
             createdAt: new Date().toISOString(),

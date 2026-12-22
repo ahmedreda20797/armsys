@@ -27,8 +27,9 @@ import {
   CheckCircle2, AlertTriangle, Clock, Loader2, Eye, BarChart3,
   UserCheck, FileText,
   Target, Zap, TrendingUp, Flame,
-  CircleDot, Download, AlertOctagon, ShieldAlert,
+  CircleDot, Download, AlertOctagon, ShieldAlert, Share2,
 } from 'lucide-react';
+import { openShareDialog } from '@/components/sharing/share-dialog-store';
 import { SmartActionMenu } from '@/components/shared/SmartActionMenu';
 import { toast } from 'sonner';
 import { logDelete } from '@/lib/activity-logger';
@@ -619,9 +620,11 @@ function CAPAListPage() {
                               navigationContext: { id: item.id },
                             }}
                           />
-                          {/* §2 — SmartActionMenu */}
+                          {/* §2 — SmartActionMenu. §SHARING — «مشاركة» renders
+                              for every viewer of the case. */}
                           <SmartActionMenu
                             actions={[
+                              { key: 'share', label: translateUIText('مشاركة', locale), icon: <Share2 className="size-3.5" />, onSelect: () => openShareDialog({ entity: 'capaCases', id: item.id }, item.title || item.capaId || null) },
                               { key: 'delete', label: translateUIText('حذف الحالة', locale), icon: <Trash2 className="size-3.5" />, destructive: true, onSelect: () => setDeletingId(item.id), hidden: !canDelete },
                             ]}
                           />

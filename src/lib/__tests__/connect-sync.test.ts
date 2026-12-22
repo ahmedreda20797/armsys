@@ -417,17 +417,17 @@ describe('Sync policy + client merge (pure helpers)', () => {
   it('applySyncPayload merges new+updated without duplicates and advances the cursor forward only', async () => {
     const { applySyncPayload, makeInitialCache } = await import('@/lib/connect/client-merge');
     const cache = makeInitialCache(
-      [{ id: 'a', conversationId: 'c', senderUserId: 'u', senderName: null, body: 'أ', replyToId: null, replyPreview: null, mentions: null, references: null, editedAt: null, deletedAt: null, createdAt: '', createdAtMs: 1 }],
+      [{ id: 'a', conversationId: 'c', senderUserId: 'u', senderName: null, body: 'أ', replyToId: null, replyPreview: null, mentions: null, references: null, share: null, editedAt: null, deletedAt: null, createdAt: '', createdAtMs: 1 }],
       false, 'a', 'a',
     );
     const payload = {
       conversationId: 'c',
       newMessages: [
-        { id: 'b', conversationId: 'c', senderUserId: 'u', senderName: null, body: 'ب', replyToId: null, replyPreview: null, mentions: null, references: null, editedAt: null, deletedAt: null, createdAt: '', createdAtMs: 2 },
+        { id: 'b', conversationId: 'c', senderUserId: 'u', senderName: null, body: 'ب', replyToId: null, replyPreview: null, mentions: null, references: null, share: null, editedAt: null, deletedAt: null, createdAt: '', createdAtMs: 2 },
       ],
       updatedMessages: [
         // Same id 'a' with an edit → replaces in place.
-        { id: 'a', conversationId: 'c', senderUserId: 'u', senderName: null, body: 'أ معدلة', replyToId: null, replyPreview: null, mentions: null, references: null, editedAt: 'now', deletedAt: null, createdAt: '', createdAtMs: 1 },
+        { id: 'a', conversationId: 'c', senderUserId: 'u', senderName: null, body: 'أ معدلة', replyToId: null, replyPreview: null, mentions: null, references: null, share: null, editedAt: 'now', deletedAt: null, createdAt: '', createdAtMs: 1 },
       ],
       cursor: 'b',
       typing: [],

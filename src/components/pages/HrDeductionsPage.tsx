@@ -53,7 +53,9 @@ import {
   Loader2,
   CalendarDays,
   Archive,
+  Share2,
 } from 'lucide-react';
+import { openShareDialog } from '@/components/sharing/share-dialog-store';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog';
 import { SmartActionMenu } from '@/components/shared/SmartActionMenu';
@@ -564,15 +566,15 @@ export default function HrDeductionsPage() {
                             </>
                           )}
                           {/* §2 — SmartActionMenu (primary decision buttons stay visible);
-                              delete requires confirmation (§20) */}
-                          {canDelete && (
-                            <SmartActionMenu
-                              actions={[
-                                { key: 'archive', label: (ded as any).archived ? translateUIText('استعادة من الأرشيف', locale) : translateUIText('أرشفة', locale), icon: <Archive className="size-3.5" />, onSelect: () => ((ded as any).archived ? void handleArchive(ded.id, false) : setArchivingId(ded.id)), hidden: !canUpdate },
-                                { key: 'delete', label: translateUIText('حذف', locale), icon: <Trash2 className="size-3.5" />, destructive: true, onSelect: () => setDeletingId(ded.id) },
-                              ]}
-                            />
-                          )}
+                              delete requires confirmation (§20).
+                              §SHARING — «مشاركة» renders for every viewer. */}
+                          <SmartActionMenu
+                            actions={[
+                              { key: 'share', label: translateUIText('مشاركة', locale), icon: <Share2 className="size-3.5" />, onSelect: () => openShareDialog({ entity: 'hrDeductions', id: ded.id }, ded.reason || null) },
+                              { key: 'archive', label: (ded as any).archived ? translateUIText('استعادة من الأرشيف', locale) : translateUIText('أرشفة', locale), icon: <Archive className="size-3.5" />, onSelect: () => ((ded as any).archived ? void handleArchive(ded.id, false) : setArchivingId(ded.id)), hidden: !canUpdate },
+                              { key: 'delete', label: translateUIText('حذف', locale), icon: <Trash2 className="size-3.5" />, destructive: true, onSelect: () => setDeletingId(ded.id), hidden: !canDelete },
+                            ]}
+                          />
                         </div>
                       </div>
                     </motion.div>
@@ -601,9 +603,9 @@ export default function HrDeductionsPage() {
                       <TableHead className="text-slate-400 text-sm font-medium"><T>تاريخ الخصم</T></TableHead>
                       <TableHead className="text-slate-400 text-sm font-medium"><T>السبب</T></TableHead>
                       <TableHead className="text-slate-400 text-sm font-medium"><T>الحالة</T></TableHead>
-                      {(canUpdate || canDelete) && (
-                        <TableHead className="text-slate-400 text-sm font-medium"><T>إجراءات</T></TableHead>
-                      )}
+                      {/* §SHARING — the actions column is always present
+                          (every viewer can share a record they can see). */}
+                      <TableHead className="text-slate-400 text-sm font-medium"><T>إجراءات</T></TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -642,6 +644,7 @@ export default function HrDeductionsPage() {
                                 unified ConfirmDialog (no accidental deletes). */}
                             <SmartActionMenu
                               actions={[
+                                { key: 'share', label: translateUIText('مشاركة', locale), icon: <Share2 className="size-3.5" />, onSelect: () => openShareDialog({ entity: 'hrDeductions', id: ded.id }, ded.reason || null) },
                                 { key: 'capa', label: translateUIText('إنشاء CAPA من هذه المخالفة', locale), icon: <ShieldAlert className="size-3.5" />, onSelect: () => requestAnimationFrame(() => { document.getElementById('hr-inline-capa')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }), hidden: !(canCreateCapa && !(ded as any).relatedCapaId && ded.status === 'approved') },
                                 { key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3.5" />, onSelect: () => openEditDialog(ded), hidden: !canUpdate },
                                 { key: 'archive', label: (ded as any).archived ? translateUIText('استعادة من الأرشيف', locale) : translateUIText('أرشفة', locale), icon: <Archive className="size-3.5" />, onSelect: () => ((ded as any).archived ? void handleArchive(ded.id, false) : setArchivingId(ded.id)), hidden: !canUpdate },

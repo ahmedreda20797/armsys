@@ -71,7 +71,8 @@ import {
   usePinToggleAction,
 } from '@/components/shared/NavigationMarks';
 import type { NavigationDescriptor } from '@/lib/personalization';
-import { Star, Pin as PinIcon } from 'lucide-react';
+import { Star, Pin as PinIcon, Share2 } from 'lucide-react';
+import { openShareDialog } from '@/components/sharing/share-dialog-store';
 import { PageHeaderBar } from '@/components/shared/PageHeaderBar';
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog';
 import {
@@ -186,6 +187,8 @@ const EmployeeRowActions = memo(function EmployeeRowActions({
         { key: 'view', label: 'الملف الشخصي', icon: <UserCircle className="size-3.5" />, onSelect: () => onOpen360(emp.id), hidden: !canOpenEmployee360 },
         // §EMPLOYEE-PERFORMANCE-HUB — the analytical workspace entry.
         { key: 'performanceHub', label: 'مركز أداء الموظف', icon: <Target className="size-3.5" />, onSelect: () => useAppStore.getState().navigateTo('employeePerformanceHub', undefined, { employeeId: emp.id }), hidden: !canOpenEmployee360 },
+        // §SHARING — available to every viewer (a share is a reference).
+        { key: 'share', label: 'مشاركة', icon: <Share2 className="size-3.5" />, onSelect: () => openShareDialog({ entity: 'employees', id: emp.id }, emp.name) },
         { key: 'edit', label: 'تعديل', icon: <Pencil className="size-3.5" />, onSelect: () => onEdit(emp), hidden: !canUpdate },
         {
           key: 'favorite',

@@ -42,7 +42,8 @@ import type { OverflowMenuItem } from '@/components/shared/OverflowMenu';
 import { InlineFormPanel } from '@/components/shared/InlineFormPanel';
 import { useMarkState, useFavoriteToggleAction, usePinToggleAction } from '@/components/shared/NavigationMarks';
 import type { NavigationDescriptor } from '@/lib/personalization';
-import { Pin as PinIcon, ShieldCheck } from 'lucide-react';
+import { Pin as PinIcon, Share2, ShieldCheck } from 'lucide-react';
+import { openShareDialog } from '@/components/sharing/share-dialog-store';
 import { cn } from '@/lib/utils';
 import { EmployeeSearchInput } from '@/components/shared/EmployeeSearchInput';
 import { CAPAInlineForm } from '@/components/shared/inline-forms';
@@ -697,6 +698,8 @@ function ObservationCard({
 
   const overflowItems: OverflowMenuItem[] = [
     { key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3.5" />, onSelect: onEdit, separatorBefore: true },
+    // §SHARING — available to every viewer (a share is a reference).
+    { key: 'share', label: translateUIText('مشاركة', locale), icon: <Share2 className="size-3.5" />, onSelect: () => openShareDialog({ entity: 'qualityObservations', id: obs.id }, obs.categoryName || null) },
     { key: 'favorite', label: markState.favoriteActive ? translateUIText('إزالة من المفضلة', locale) : translateUIText('إضافة للمفضلة ⭐', locale), icon: <Star className={cn('size-3.5', markState.favoriteActive && 'text-amber-400 fill-amber-400')} />, onSelect: () => void toggleFavorite(descriptor) },
     { key: 'pin', label: markState.pinActive ? translateUIText('إزالة التثبيت', locale) : translateUIText('تثبيت 📌', locale), icon: <PinIcon className={cn('size-3.5', markState.pinActive && 'text-cyan-400 fill-cyan-400')} />, onSelect: () => void togglePin(descriptor) },
     { key: 'capa', label: translateUIText('إنشاء CAPA', locale), icon: <ShieldCheck className="size-3.5" />, onSelect: () => onCreateCapa(obs), separatorBefore: true },

@@ -54,7 +54,9 @@ import {
   FileSpreadsheet,
   Pencil,
   Building2,
+  Share2,
 } from 'lucide-react';
+import { openShareDialog } from '@/components/sharing/share-dialog-store';
 import { SmartActionMenu } from '@/components/shared/SmartActionMenu';
 import { EmployeeSearchInput } from '@/components/shared/EmployeeSearchInput';
 import type { Employee } from '@/types';
@@ -697,9 +699,9 @@ export default function AttendancePage() {
                   <TableHead className="text-slate-400 text-sm font-medium"><T>الانصراف</T></TableHead>
                   <TableHead className="text-slate-400 text-sm font-medium"><T>الحالة</T></TableHead>
                   <TableHead className="text-slate-400 text-sm font-medium hidden md:table-cell"><T>ملاحظات</T></TableHead>
-                  {(canUpdate || canDelete) && (
-                    <TableHead className="text-slate-400 text-sm font-medium"><T>إجراءات</T></TableHead>
-                  )}
+                  {/* §SHARING — the actions column is always present
+                      (every viewer can share a record they can see). */}
+                  <TableHead className="text-slate-400 text-sm font-medium"><T>إجراءات</T></TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -748,17 +750,18 @@ export default function AttendancePage() {
                     <TableCell className="text-slate-400 text-sm hidden md:table-cell">
                       {rec.notes || '—'}
                     </TableCell>
-                    {(canUpdate || canDelete) && (
-                      <TableCell>
-                        {/* §2 — SmartActionMenu: icon fan with tooltips */}
-                        <SmartActionMenu
-                          actions={[
-                            { key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3.5" />, onSelect: () => openEditDialog(rec), hidden: !canUpdate },
-                            { key: 'delete', label: translateUIText('حذف', locale), icon: <Trash2 className="size-3.5" />, destructive: true, onSelect: () => setDeletingId(rec.id), hidden: !canDelete },
-                          ]}
-                        />
-                      </TableCell>
-                    )}
+                    {/* §SHARING — always present (share is viewer-level). */}
+                    <TableCell>
+                      {/* §2 — SmartActionMenu: icon fan with tooltips.
+                          §SHARING — «مشاركة» renders for every viewer. */}
+                      <SmartActionMenu
+                        actions={[
+                          { key: 'share', label: translateUIText('مشاركة', locale), icon: <Share2 className="size-3.5" />, onSelect: () => openShareDialog({ entity: 'attendance', id: rec.id }, rec.employeeName || null) },
+                          { key: 'edit', label: translateUIText('تعديل', locale), icon: <Pencil className="size-3.5" />, onSelect: () => openEditDialog(rec), hidden: !canUpdate },
+                          { key: 'delete', label: translateUIText('حذف', locale), icon: <Trash2 className="size-3.5" />, destructive: true, onSelect: () => setDeletingId(rec.id), hidden: !canDelete },
+                        ]}
+                      />
+                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>

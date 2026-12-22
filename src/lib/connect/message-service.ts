@@ -45,6 +45,7 @@ import type {
   MessageReference,
   MessageView,
   SendMessageResult,
+  SharedRecordRef,
   UserConversationIndex,
 } from './types';
 
@@ -82,6 +83,7 @@ function toMessageView(record: MessageRecord, replyTarget?: MessageRecord | null
       : null,
     mentions: deleted ? null : (record.mentions ?? null),
     references: deleted ? null : (record.references ?? null),
+    share: deleted ? null : (record.share ?? null),
     editedAt: record.editedAt ?? null,
     deletedAt: record.deletedAt ?? null,
     createdAt: record.createdAt,
@@ -121,6 +123,13 @@ export interface SendMessageInput {
   mentions: string[] | null;
   /** Already-validated; existence-checked here. */
   references: MessageReference[] | null;
+  /**
+   * §SHARING — already-authorized at the ROUTE layer (the sender
+   * resolved 'granted' against the live permission system) and
+   * shape-validated here. A pointer only — never display data.
+   * Optional: ordinary composer sends never carry one.
+   */
+  share?: SharedRecordRef | null;
   /** Pre-resolved active members (mention filter + index writes). */
   activeMemberIds: string[];
   conversation: ConversationRecord;
@@ -148,10 +157,11 @@ function buildMessageRecord(params: {
   senderName: string | null;
   body: string;
   clientKey: string | null;
-  replyToId: string | null;
-  mentions: string[] | null;
-  references: MessageReference[] | null;
-  createdAtIso: string;
+    replyToId: string | null;
+    mentions: string[] | null;
+    references: MessageReference[] | null;
+    share: SharedRecordRef | null;
+    createdAtIso: string;
   createdAtMs: number;
 }): MessageRecord {
   return {
@@ -164,6 +174,7 @@ function buildMessageRecord(params: {
     replyToId: params.replyToId,
     mentions: params.mentions,
     references: params.references,
+    share: params.share,
     editedAt: null,
     deletedAt: null,
     deletedBy: null,
@@ -280,6 +291,17 @@ export async function sendMessage(input: SendMessageInput): Promise<SendMessageR
     }
   }
 
+  // §SHARING — shape guard only (entity/id non-empty strings). The
+  // route already verified the sender's authorization against the
+  // live permission system; the stored payload stays a bare pointer.
+  if (input.share) {
+    const { entity, id } = input.share;
+    if (typeof entity !== 'string' || entity.length === 0
+      || typeof id !== 'string' || id.length === 0 || id.length > 128) {
+      throw new MessageValidationError('مرجع السجل المشترك غير صالح');
+    }
+  }
+
   const messageId = connectNewPushKey(messagesRoot(conversationId));
   const createdAtMs = Date.now();
   const createdAtIso = new Date(createdAtMs).toISOString();
@@ -327,6 +349,7 @@ export async function sendMessage(input: SendMessageInput): Promise<SendMessageR
     replyToId: input.replyToId,
     mentions,
     references: input.references,
+    share: input.share ?? null,
     createdAtIso,
     createdAtMs,
   });
@@ -521,6 +544,8 @@ export async function deleteMessageTombstone(
     // Mentions/refs die with the content (no notifications from dead text).
     [`conversations/${conversationId}/messages/${messageId}/mentions`]: null,
     [`conversations/${conversationId}/messages/${messageId}/references`]: null,
+    // §SHARING — the pointer is message content: it dies with the tombstone.
+    [`conversations/${conversationId}/messages/${messageId}/share`]: null,
   };
   if (wasLast) {
     map[`conversations/${conversationId}/lastMessagePreview`] = null;
