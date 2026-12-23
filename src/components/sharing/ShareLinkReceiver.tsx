@@ -3,12 +3,14 @@
 //  QNALYS Sharing — SHARE-LINK RECEIVER (boot intent)
 //
 //  The app is a single-route SPA (the store IS the router; the URL
-//  never changes), so a shared link lands on the app root as a
-//  FRAGMENT intent: `#share={entity}/{id}`. This receiver is the ONE
-//  boot surface that consumes it — the same doctrine as the
-//  notification deep links (navParams → page shim):
+//  never changes), so a shared link lands on the app root as a boot
+//  intent: the modern QUERY form `?share={entity}/{id}` (crawler-
+//  visible — it powers the Open Graph preview) or the LEGACY
+//  fragment `#share={entity}/{id}` (backward compatibility). This
+//  receiver is the ONE boot surface that consumes either — the same
+//  doctrine as the notification deep links:
 //
-//    capture the fragment ONCE (lazy state — nothing to re-render)
+//    capture the intent ONCE (lazy state — nothing to re-render)
 //    → STRIP it from the address bar (the pointer never lingers in
 //    the URL or history) → WAIT for authentication (the login overlay
 //    shows on the same URL if needed; the receiver resolves once an
@@ -32,7 +34,7 @@ import { toast } from 'sonner';
 import { useAuth } from '@/contexts/AuthContext';
 import { useAppStore } from '@/lib/store';
 import { apiFetch } from '@/lib/query-provider';
-import { parseShareHash, stripShareFragmentFromUrl } from '@/lib/sharing/share-links';
+import { parseShareIntent, stripShareIntentFromUrl } from '@/lib/sharing/share-links';
 import { buildShareNavigation } from '@/lib/sharing/share-navigation';
 import type { SharedRecordCardView, SharedRecordRef } from '@/lib/sharing/types';
 
@@ -46,7 +48,9 @@ export function ShareLinkReceiver() {
   // The boot intent — read once from the URL (null on the server and
   // for every ordinary visit).
   const [pendingRef] = useState<SharedRecordRef | null>(() => (
-    typeof window === 'undefined' ? null : parseShareHash(window.location.hash)
+    typeof window === 'undefined'
+      ? null
+      : parseShareIntent({ search: window.location.search, hash: window.location.hash })
   ));
   // Flipped only when a resolution COMPLETES — a cancelled run (an
   // effect re-run while in flight) never blocks the next attempt.
@@ -54,7 +58,7 @@ export function ShareLinkReceiver() {
 
   // Strip the pointer from the address bar (DOM/history only).
   useEffect(() => {
-    if (pendingRef) stripShareFragmentFromUrl();
+    if (pendingRef) stripShareIntentFromUrl();
   }, [pendingRef]);
 
   useEffect(() => {

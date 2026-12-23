@@ -61,7 +61,11 @@ describe('§ONE-SOURCE — the category vocabulary has exactly one canonical def
 
   it('the legacy standalone categories page is gone (routes into the Settings Center)', () => {
     assert.equal(existsSync(join(process.cwd(), 'src/components/pages/quality-kpi/ObservationCategoriesPage.tsx')), false);
-    const router = read('src/app/page.tsx');
+    // §SHARE-PREVIEW — the client page router now lives in AppRoot
+    // (src/app/page.tsx is the thin Server Component that renders it
+    // for crawler metadata); the route CONTRACT is unchanged.
+    assert.ok(read('src/app/page.tsx').includes('<AppRoot />'), 'the root route still renders the application root');
+    const router = read('src/components/shell/AppRoot.tsx');
     assert.ok(router.includes("case 'observationCategories':"));
     assert.ok(router.includes('initialSection="masterData"'), 'legacy route must deep-link into the Settings Center');
     assert.ok(!router.includes('quality-kpi/ObservationCategoriesPage'), 'no dangling import of the deleted page');

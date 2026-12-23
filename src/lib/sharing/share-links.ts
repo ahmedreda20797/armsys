@@ -2,13 +2,19 @@
 // ══════════════════════════════════════════════════════════════
 //  QNALYS Sharing — LINK ARCHITECTURE
 //
-//  A share link is `{app-url}#share={entity}/{id}` — a URL FRAGMENT:
-//    • never transmitted to the server (no sensitive data in any
-//      request line, referrer or log),
-//    • contains ONLY the pointer (entity type + record id) — no
-//      token, no permission, no authorization, no user identity,
-//      no title (§LINKS: "no permanent authorization embedded in
-//      the link").
+//  A share link is `{app-url}/?share={entity}/{id}` — a QUERY
+//  PARAMETER carrying the pointer (entity type + record id) and
+//  NOTHING else: no token, no permission, no authorization, no user
+//  identity, no title (§LINKS: "no permanent authorization embedded
+//  in the link").
+//
+//  §PREVIEW — the query IS delivered to the server, so the root
+//  page's generateMetadata (lib/sharing/share-preview) can render
+//  entity-aware Open Graph metadata for messaging-platform crawlers
+//  (which never receive fragments). Legacy `#share=` fragment links
+//  REMAIN fully supported for backward compatibility — the receiver
+//  parses both; fragments simply don't produce crawler previews.
+//
 //  Possession of the link is NEVER authorization: the receiver
 //  resolves it through /api/share/resolve, which recomputes the
 //  CURRENT viewer's authorization from the live permission system.
@@ -29,33 +35,29 @@ export function isValidShareId(id: unknown): id is string {
   return isValidEntityId(id);
 }
 
-/**
- * Build the stable internal link for a record. Uses the CURRENT page
- * URL (origin + pathname — the app is a single-route SPA, so the
- * pathname is the app root) as the base. The fragment carries the
- * pointer only.
- */
-export function buildShareLink(ref: SharedRecordRef): string {
-  let base = '/';
-  if (typeof window !== 'undefined' && window.location) {
-    const { origin, pathname } = window.location;
-    base = origin ? `${origin}${pathname}` : pathname;
-  }
-  return `${base}#share=${encodeURIComponent(ref.entity)}/${encodeURIComponent(ref.id)}`;
-}
+/** The query parameter name carrying the share pointer. */
+export const SHARE_QUERY_PARAM = 'share';
 
-/** The exact fragment prefix this module owns (other hashes pass through untouched). */
+/** The legacy fragment prefix (backward compatibility — still parsed). */
 export const SHARE_FRAGMENT_PREFIX = '#share=';
 
 /**
- * Parse a location hash into a share reference. Returns null for any
- * foreign fragment, malformed payload, unknown entity type or invalid
- * id — a junk link is simply "no share link" (fail closed, never
- * guessed).
+ * Build the stable internal link for a record. Uses the CURRENT page
+ * URL (origin + pathname — the app is a single-route SPA, so the
+ * pathname is the app root) as the base. The QUERY parameter carries
+ * the pointer only — crawler-visible for preview metadata.
  */
-export function parseShareHash(hash: string | null | undefined): SharedRecordRef | null {
-  if (!hash || typeof hash !== 'string' || !hash.startsWith(SHARE_FRAGMENT_PREFIX)) return null;
-  const payload = hash.slice(SHARE_FRAGMENT_PREFIX.length);
+export function buildShareLink(ref: SharedRecordRef): string {
+  let base = '/?';
+  if (typeof window !== 'undefined' && window.location) {
+    const { origin, pathname } = window.location;
+    base = origin ? `${origin}${pathname}?` : `${pathname}?`;
+  }
+  return `${base}${SHARE_QUERY_PARAM}=${encodeURIComponent(ref.entity)}/${encodeURIComponent(ref.id)}`;
+}
+
+/** Shared payload parser: "entity/id" → validated reference (or null). */
+function parseSharePayload(payload: string): SharedRecordRef | null {
   const sep = payload.indexOf('/');
   if (sep <= 0) return null;
   let entity: string;
@@ -72,13 +74,52 @@ export function parseShareHash(hash: string | null | undefined): SharedRecordRef
 }
 
 /**
- * Strip the share fragment from the address bar WITHOUT touching the
- * history entry's state object (the Qnalys history controller owns
- * that state; passing it through keeps it intact). Safe to call when
- * no fragment exists.
+ * Parse a location.search into a share reference. Returns null for
+ * any other/absent parameter, unknown entity type, or invalid id —
+ * junk is simply "no share link" (fail closed, never guessed).
  */
-export function stripShareFragmentFromUrl(): void {
-  if (typeof window === 'undefined' || !window.history) return;
+export function parseShareSearch(search: string | null | undefined): SharedRecordRef | null {
+  if (!search || typeof search !== 'string') return null;
+  const params = new URLSearchParams(search);
+  const raw = params.get(SHARE_QUERY_PARAM);
+  if (!raw) return null;
+  return parseSharePayload(raw);
+}
+
+/**
+ * Parse a location hash into a share reference (LEGACY fragment
+ * links — kept working for backward compatibility). Same fail-closed
+ * rules as the query parser.
+ */
+export function parseShareHash(hash: string | null | undefined): SharedRecordRef | null {
+  if (!hash || typeof hash !== 'string' || !hash.startsWith(SHARE_FRAGMENT_PREFIX)) return null;
+  return parseSharePayload(hash.slice(SHARE_FRAGMENT_PREFIX.length));
+}
+
+/**
+ * The ONE receiver-side parser: the query parameter wins (the modern
+ * link format), the legacy fragment is the fallback.
+ */
+export function parseShareIntent(location: { search?: string | null; hash?: string | null }): SharedRecordRef | null {
+  return parseShareSearch(location.search) ?? parseShareHash(location.hash);
+}
+
+/**
+ * Strip BOTH share carriers from the address bar — the `share` query
+ * parameter (other parameters are preserved) and the legacy fragment —
+ * WITHOUT touching the history entry's state object (the Qnalys
+ * history controller owns that state; passing it through keeps it
+ * intact). Safe to call when nothing is present.
+ */
+export function stripShareIntentFromUrl(): void {
+  if (typeof window === 'undefined' || !window.history || !window.location) return;
   const { pathname, search } = window.location;
-  window.history.replaceState(window.history.state, '', `${pathname}${search}`);
+  const params = new URLSearchParams(search);
+  let cleanedSearch = search;
+  if (params.has(SHARE_QUERY_PARAM)) {
+    params.delete(SHARE_QUERY_PARAM);
+    const qs = params.toString();
+    cleanedSearch = qs ? `?${qs}` : '';
+  }
+  window.history.replaceState(window.history.state, '', `${pathname}${cleanedSearch}`);
 }

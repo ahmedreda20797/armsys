@@ -98,8 +98,12 @@ describe('§CONNECT-NAV — deep-link compatibility', () => {
     assert.match(source, /'connect'/, "PageId union keeps 'connect'");
   });
 
-  it('src/app/page.tsx still routes the connect page id to the overlay-opening shim', () => {
-    const source = readFileSync(join(projectRoot, 'src', 'app', 'page.tsx'), 'utf8');
+  it('the application root still routes the connect page id to the overlay-opening shim', () => {
+    // §SHARE-PREVIEW — the client page router now lives in AppRoot
+    // (src/app/page.tsx is the thin Server Component that renders it
+    // for crawler metadata); the route CONTRACT is unchanged.
+    assert.match(readFileSync(join(projectRoot, 'src', 'app', 'page.tsx'), 'utf8'), /<AppRoot \/>/, 'the root route renders the application root');
+    const source = readFileSync(join(projectRoot, 'src', 'components', 'shell', 'AppRoot.tsx'), 'utf8');
     assert.match(source, /case 'connect':\s*return <ConnectPage/, "renderPage keeps the 'connect' case");
     assert.match(source, /ConnectPage\s*=\s*dynamic/, 'ConnectPage stays lazy-imported');
   });

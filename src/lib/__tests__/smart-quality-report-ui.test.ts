@@ -858,7 +858,11 @@ describe('smart report §52/§57 — executive refinement contracts', () => {
 
 describe('smart report §33 — registration & regression safety', () => {
   it('is routed by the SPA page router without touching existing tabs', () => {
-    const appPageSrc = stripComments(readFileSync(join(PROJECT_ROOT, 'src', 'app', 'page.tsx'), 'utf8'));
+    // §SHARE-PREVIEW — the client page router now lives in AppRoot
+    // (src/app/page.tsx is the thin Server Component that renders it
+    // for crawler metadata); the route CONTRACT is unchanged.
+    assert.equal(readFileSync(join(PROJECT_ROOT, 'src', 'app', 'page.tsx'), 'utf8').includes('<AppRoot />'), true);
+    const appPageSrc = stripComments(readFileSync(join(PROJECT_ROOT, 'src', 'components', 'shell', 'AppRoot.tsx'), 'utf8'));
     assert.equal(appPageSrc.includes("case 'smartQualityReport':"), true);
     // Existing Phase 2/3 tabs remain untouched in the router.
     assert.equal(appPageSrc.includes("case 'kpiReports':"), true);

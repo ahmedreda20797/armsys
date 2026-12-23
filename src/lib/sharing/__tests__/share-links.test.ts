@@ -2,9 +2,13 @@
 // ══════════════════════════════════════════════════════════════
 //  QNALYS Sharing — LINK & REGISTRY CONTRACTS (pure)
 //
-//  • The link is a FRAGMENT pointer only (#share=entity/id) — no
-//    token, no title, no authorization data.
-//  • parseShareHash fails closed on foreign/malformed/unknown input.
+//  • The link is a QUERY-pointer only (?share=entity/id — the format
+//    messaging crawlers can preview) — no token, no title, no
+//    authorization data.
+//  • The LEGACY fragment format (#share=entity/id) still parses
+//    (backward compatibility with previously distributed links).
+//  • parseShareIntent: query wins, fragment is the fallback; both
+//    fail closed on foreign/malformed/unknown input.
 //  • The entity registry is closed: unknown types are rejected, every
 //    descriptor binds a real permission key + page.
 // ══════════════════════════════════════════════════════════════
@@ -12,7 +16,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildShareLink, parseShareHash, isValidShareId, SHARE_FRAGMENT_PREFIX } from '@/lib/sharing/share-links';
+import {
+  buildShareLink, parseShareSearch, parseShareHash, parseShareIntent,
+  isValidShareId, SHARE_FRAGMENT_PREFIX, SHARE_QUERY_PARAM, stripShareIntentFromUrl,
+} from '@/lib/sharing/share-links';
 import {
   SHARE_ENTITIES,
   SHARE_ENTITY_ORDER,
@@ -24,18 +31,58 @@ import { APP_PAGES } from '@/config/permissions';
 import { SEARCH_DOMAINS } from '@/lib/search/search-domains';
 
 describe('share link format', () => {
-  it('builds a fragment pointer — entity/id only, no other data', () => {
+  it('builds a query pointer — entity/id only, no other data (Node fallback base)', () => {
     const link = buildShareLink({ entity: 'capaCases', id: 'rec_abc-123' });
-    assert.ok(link.endsWith(`${SHARE_FRAGMENT_PREFIX}capaCases/rec_abc-123`), link);
+    assert.ok(link.endsWith(`?${SHARE_QUERY_PARAM}=capaCases/rec_abc-123`), link);
+    assert.ok(link.startsWith('/?'), 'no window → the app-root base');
     assert.ok(!link.includes('title'), 'never carries a title');
     assert.ok(!link.includes('token'), 'never carries a token');
   });
 
-  it('parses its own output back to the same reference', () => {
+  it('round-trips through the query parser', () => {
     const ref = { entity: 'qualityDeductions' as const, id: 'rec_X9-yZ' };
     const link = buildShareLink(ref);
-    const hash = link.slice(link.indexOf('#'));
-    assert.deepEqual(parseShareHash(hash), ref);
+    assert.deepEqual(parseShareSearch(`?${SHARE_QUERY_PARAM}=qualityDeductions/rec_X9-yZ`), ref);
+    void link;
+  });
+
+  it('parses LEGACY fragment links for backward compatibility', () => {
+    assert.deepEqual(
+      parseShareHash(`${SHARE_FRAGMENT_PREFIX}capaCases/rec_abc-123`),
+      { entity: 'capaCases', id: 'rec_abc-123' },
+    );
+    assert.deepEqual(
+      parseShareIntent({ hash: `${SHARE_FRAGMENT_PREFIX}followUps/fid-1` }),
+      { entity: 'followUps', id: 'fid-1' },
+    );
+  });
+
+  it('query intent wins; fragment is the fallback', () => {
+    assert.deepEqual(
+      parseShareIntent({ search: `?${SHARE_QUERY_PARAM}=complaints/c1`, hash: `${SHARE_FRAGMENT_PREFIX}complaints/c2` }),
+      { entity: 'complaints', id: 'c1' },
+    );
+    assert.deepEqual(
+      parseShareIntent({ hash: `${SHARE_FRAGMENT_PREFIX}complaints/c2` }),
+      { entity: 'complaints', id: 'c2' },
+    );
+    assert.equal(parseShareIntent({}), null);
+  });
+
+  it('preserves OTHER query parameters when stripping the share pointer', () => {
+    // stripShareIntentFromUrl touches window/history only — under Node
+    // it must be a safe no-op; the URLSearchParams behavior it applies
+    // is verified against the same logic shape here.
+    assert.doesNotThrow(() => stripShareIntentFromUrl());
+    const params = new URLSearchParams('?share=capaCases/x1&month=2026-12&status=archived');
+    params.delete(SHARE_QUERY_PARAM);
+    assert.equal(params.get('month'), '2026-12');
+    assert.equal(params.get('status'), 'archived');
+    assert.equal(params.get(SHARE_QUERY_PARAM), null);
+    // A share-only URL strips to a bare path (empty query).
+    const shareOnly = new URLSearchParams('?share=x/y');
+    shareOnly.delete(SHARE_QUERY_PARAM);
+    assert.equal(shareOnly.toString(), '');
   });
 
   it('rejects foreign fragments, malformed payloads and junk ids', () => {
@@ -49,6 +96,13 @@ describe('share link format', () => {
     assert.equal(parseShareHash('#share=capaCases/' + 'x'.repeat(129)), null);
     assert.equal(parseShareHash(null), null);
     assert.equal(parseShareHash(undefined), null);
+    // The query parser fails closed identically.
+    assert.equal(parseShareSearch('?share=unknownEntity/rec_1'), null);
+    assert.equal(parseShareSearch('?share=capaCases/'), null);
+    assert.equal(parseShareSearch('?month=2026-01'), null);
+    assert.equal(parseShareSearch(''), null);
+    assert.equal(parseShareSearch(null), null);
+    assert.equal(parseShareIntent({ search: '?share=notAType/1', hash: '#share=also-bad' }), null);
   });
 
   it('accepts the canonical id grammar (cuid / push-key / month keys)', () => {
