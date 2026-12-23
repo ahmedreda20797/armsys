@@ -30,7 +30,7 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Award, Banknote, BookOpen, CalendarCog, ClipboardCheck, Clock, Eye, FileText,
-  History, Loader2, MessageSquareWarning, Network, Plane, Search, Shield,
+  History, Link2, Loader2, MessageSquareWarning, Network, Plane, Search, Shield,
   ShieldCheck, Users, X,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
@@ -42,6 +42,8 @@ import { authFetch } from '@/lib/api-fetch';
 import { cn } from '@/lib/utils';
 import {
   MIN_QUERY_LENGTH,
+  EVIDENCE_FIELD_LABEL,
+  canonicalEvidenceUrlCore,
   buildSearchNavigation,
   type SearchApiResponse,
   type SearchDomain,
@@ -89,7 +91,13 @@ function loadRecentQueries(): string[] {
 function saveRecentQuery(query: string): void {
   try {
     if (!query) return;
-    const next = [query, ...loadRecentQueries().filter((q) => q !== query)].slice(0, MAX_RECENT);
+    // §URL-PRIVACY — a URL-shaped recent persists only its matchable
+    // core: scheme, query string and fragment (signed tokens, private
+    // parameters) are never written to localStorage. Non-URL queries
+    // keep the existing verbatim behavior, and the stripped core still
+    // re-runs to the same record (both sides canonicalize alike).
+    const stored = canonicalEvidenceUrlCore(query) ?? query;
+    const next = [stored, ...loadRecentQueries().filter((q) => q !== stored)].slice(0, MAX_RECENT);
     window.localStorage.setItem(RECENT_KEY, JSON.stringify(next));
   } catch {
     // storage unavailable — recents are optional
@@ -257,7 +265,11 @@ export function GlobalSearch() {
     const all: FlatRow[] = [];
     const sel: FlatRow[] = [];
     const push = (row: SearchRow) => {
-      const entry: FlatRow = { row, index: selectable.length };
+      // §TDZ-FIX — `index` is the keyboard position: selectable rows get
+      // sel.length (re-confirmed below), headings never consume it. The
+      // factory MUST NOT reference the outer `selectable` — the const is
+      // still uninitialized while this closure runs (dc28256 regression).
+      const entry: FlatRow = { row, index: sel.length };
       if (row.kind !== 'heading') {
         entry.index = sel.length;
         sel.push(entry);
@@ -543,6 +555,10 @@ export function GlobalSearch() {
               case 'result': {
                 const result = row.result;
                 const Icon = DOMAIN_ICONS[result.domain] ?? FileText;
+                // §URL-EVIDENCE — honest indication that THIS record was
+                // found through an evidence link (the URL itself is never
+                // projected — only the match label travels in the contract).
+                const evidenceMatch = result.matchedFields.includes(EVIDENCE_FIELD_LABEL);
                 const metaLine = [
                   result.subtitle,
                   ...(result.metadata ?? []),
@@ -571,6 +587,15 @@ export function GlobalSearch() {
                         {result.status && (
                           <span className="shrink-0 rounded-full border border-slate-700/60 bg-slate-800/80 px-1.5 py-px text-[10px] text-slate-300">
                             {result.status}
+                          </span>
+                        )}
+                        {evidenceMatch && (
+                          <span
+                            title={t('search.evidenceMatch')}
+                            aria-label={t('search.evidenceMatch')}
+                            className="shrink-0 rounded-full border border-slate-700/60 bg-slate-800/80 px-1.5 py-px text-slate-300"
+                          >
+                            <Link2 className="h-3 w-3" aria-hidden />
                           </span>
                         )}
                       </div>

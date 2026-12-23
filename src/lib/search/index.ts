@@ -24,4 +24,10 @@ export {
 
 export { normalizeForSearch, splitQueryTerms, MIN_QUERY_LENGTH } from './search-normalize';
 
+export {
+  EVIDENCE_FIELD_LABEL,
+  canonicalEvidenceUrlCore,
+  MIN_EVIDENCE_TERM_LENGTH,
+} from './search-url';
+
 export { buildSearchNavigation, type SearchNavigationIntent } from './search-navigation';

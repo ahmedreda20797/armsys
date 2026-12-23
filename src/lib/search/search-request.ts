@@ -11,9 +11,18 @@
 
 import { isSearchDomain } from './search-domains';
 import { MIN_QUERY_LENGTH } from './search-normalize';
+import { isUrlShaped } from './search-url';
+import { MAX_EVIDENCE_URL_LENGTH } from '@/lib/evidence-items';
 import type { SearchDomain } from './types';
 
 export const MAX_QUERY_LENGTH = 100;
+/**
+ * §URL-EVIDENCE — a URL-shaped query (a pasted evidence link) may be as
+ * long as the evidence model itself allows (MAX_EVIDENCE_URL_LENGTH);
+ * a longer query could never fully match any stored URL. Regular
+ * queries keep the original 100-char cap (backward compatible).
+ */
+export const MAX_URL_QUERY_LENGTH = MAX_EVIDENCE_URL_LENGTH;
 /** Hard cap for a domain-scoped "view all" query. */
 export const MAX_LIMIT = 50;
 /** Per-group slice for the default all-domain search. */
@@ -45,8 +54,9 @@ export function parseSearchRequestBody(
   if (trimmed.length < MIN_QUERY_LENGTH) {
     return { ok: false, error: `الحد الأدنى لنص البحث ${MIN_QUERY_LENGTH} أحرف` };
   }
-  if (trimmed.length > MAX_QUERY_LENGTH) {
-    return { ok: false, error: `الحد الأقصى لنص البحث ${MAX_QUERY_LENGTH} حرفاً` };
+  const maxQueryLength = isUrlShaped(trimmed) ? MAX_URL_QUERY_LENGTH : MAX_QUERY_LENGTH;
+  if (trimmed.length > maxQueryLength) {
+    return { ok: false, error: `الحد الأقصى لنص البحث ${maxQueryLength} حرفاً` };
   }
 
   if (domain !== undefined && domain !== null) {

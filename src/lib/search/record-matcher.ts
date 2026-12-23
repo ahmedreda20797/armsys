@@ -11,6 +11,7 @@
 // ══════════════════════════════════════════════════════════════
 
 import { normalizeForSearch } from './search-normalize';
+import { isGenericUrlTerm } from './search-url';
 
 export type MatchKind = 'exact-id' | 'exact' | 'prefix' | 'contains';
 
@@ -22,6 +23,9 @@ export interface MatchableField {
   value: string | null | undefined;
   /** 'business' = human-facing unique identifier (employee code, CAPA number). */
   idLevel?: 'business';
+  /** §URL-EVIDENCE — evidence link field: generic URL tokens and
+   *  sub-3-char terms never match it alone (overly-broad guard). */
+  evidenceUrl?: true;
 }
 
 export interface RecordMatch {
@@ -76,6 +80,10 @@ export function matchRecord(
     let termKind: MatchKind | null = null;
 
     fields.forEach((field, index) => {
+      // §URL-EVIDENCE — a scheme/TLD/extension token or a sub-3-char
+      // term would otherwise contains-match nearly every record that
+      // carries a URL. Regular fields are never restricted by this.
+      if (field.evidenceUrl && isGenericUrlTerm(term)) return;
       const value = normalizeForSearch(String(field.value ?? ''));
       if (!value) return;
       const kind = scoreFieldAgainstTerm(value, term, field.idLevel);

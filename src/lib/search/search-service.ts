@@ -32,6 +32,7 @@ import { migratePermission, type PermissionsMap } from '@/config/permissions';
 import { logServerFailure } from '@/lib/api-error';
 
 import { normalizeForSearch, splitQueryTerms } from './search-normalize';
+import { evidenceUrlTerms } from './search-url';
 import { SEARCH_DOMAINS, SEARCH_DOMAIN_ORDER } from './search-domains';
 import { SEARCH_ADAPTERS, type AdapterContext } from './adapters';
 import { loadOrgIndex, resolveEmployeeOrgLabels } from '@/lib/reports/employee-org';
@@ -152,7 +153,10 @@ export async function runGlobalSearch(
 ): Promise<SearchApiResponse> {
   const startedAt = Date.now();
   const normalizedQuery = normalizeForSearch(parsed.query);
-  const terms = splitQueryTerms(normalizedQuery);
+  // §URL-EVIDENCE — URL-shaped terms (a pasted evidence URL) map onto
+  // their canonical host+path core so they match the equally
+  // canonicalized evidence field; every other term passes unchanged.
+  const terms = evidenceUrlTerms(splitQueryTerms(normalizedQuery));
   const empty: SearchApiResponse = { query: parsed.query, groups: [] };
   if (normalizedQuery.length === 0 || terms.length === 0) return empty;
 

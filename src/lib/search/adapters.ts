@@ -15,6 +15,12 @@
 
 import type { MatchableField } from './record-matcher';
 import { evidenceRecordMonth } from '@/lib/evidence/record-projection';
+import {
+  normalizeEvidenceItems,
+  normalizeCapaEvidenceItems,
+  type LegacyEvidenceKind,
+} from '@/lib/evidence-items';
+import { canonicalEvidenceUrlCore, EVIDENCE_FIELD_LABEL } from './search-url';
 import type { SearchDomain } from './types';
 
 type Rec = Record<string, unknown>;
@@ -96,6 +102,39 @@ function employeeNameOf(record: Rec, ctx: AdapterContext): string {
   return str(record.employeeName) || ctx.employeeNameOf(employeeId) || '';
 }
 
+// ── §URL-EVIDENCE — evidence link fields ────────────────────────
+// Each canonical 'link' evidence item contributes ONE matchable URL
+// field (canonical core via search-url) so a full URL, domain, path
+// slice or distinctive identifier finds the parent record. Read-time
+// legacy adapters (single evidence string / attachments[]) flow
+// through the SAME normalizeEvidenceItems resolver every other
+// surface uses — storage is never touched and no extra DB read is
+// made (items derive from the already-fetched rows).
+
+/** Bound for pathological data — at most 10 link fields per record. */
+const MAX_EVIDENCE_URL_FIELDS = 10;
+
+function linkUrlFieldsOf(record: Rec, items: ReturnType<typeof normalizeEvidenceItems>): MatchableField[] {
+  const fields: MatchableField[] = [];
+  for (const item of items) {
+    if (item.type !== 'link' || typeof item.url !== 'string' || item.url.trim() === '') continue;
+    const core = canonicalEvidenceUrlCore(item.url);
+    if (!core) continue;
+    fields.push({ key: 'evidenceUrl', label: EVIDENCE_FIELD_LABEL, value: core, evidenceUrl: true });
+    if (fields.length >= MAX_EVIDENCE_URL_FIELDS) break;
+  }
+  return fields;
+}
+
+function evidenceUrlFields(record: Rec, legacy: LegacyEvidenceKind): MatchableField[] {
+  return linkUrlFieldsOf(record, normalizeEvidenceItems(record as never, legacy));
+}
+
+/** CAPA carries DIFFERENT legacy fields (correctiveEvidence + structured attachments). */
+function capaEvidenceUrlFields(record: Rec): MatchableField[] {
+  return linkUrlFieldsOf(record, normalizeCapaEvidenceItems(record as never));
+}
+
 export const SEARCH_ADAPTERS: Record<SearchDomain, DomainAdapter> = {
   employees: {
     searchableFields: (r) => [
@@ -120,6 +159,7 @@ export const SEARCH_ADAPTERS: Record<SearchDomain, DomainAdapter> = {
       { key: 'type', label: 'النوع', value: str(r.type) },
       { key: 'notes', label: 'الملاحظات', value: str(r.notes) },
       { key: 'department', label: 'القسم', value: str(r.department) },
+      ...evidenceUrlFields(r, 'required-string'),
     ],
     project: (r, ctx) => ({
       title: truncate(str(r.categoryName) || str(r.type) || 'ملاحظة جودة'),
@@ -140,6 +180,7 @@ export const SEARCH_ADAPTERS: Record<SearchDomain, DomainAdapter> = {
       { key: 'type', label: 'النوع', value: str(r.type) },
       { key: 'date', label: 'التاريخ', value: str(r.date) },
       { key: 'month', label: 'الشهر', value: str(r.month) },
+      ...evidenceUrlFields(r, 'nullable-string'),
     ],
     project: (r, ctx) => ({
       title: truncate(str(r.description) || str(r.type) || 'خصم جودة'),
@@ -155,6 +196,7 @@ export const SEARCH_ADAPTERS: Record<SearchDomain, DomainAdapter> = {
       { key: 'reason', label: 'السبب', value: str(r.reason) },
       { key: 'type', label: 'النوع', value: str(r.type) },
       { key: 'month', label: 'الشهر', value: str(r.month) },
+      ...evidenceUrlFields(r, 'none'),
     ],
     project: (r, ctx) => {
       const amount = typeof r.amount === 'number' ? String(r.amount) : str(r.amount);
@@ -179,6 +221,7 @@ export const SEARCH_ADAPTERS: Record<SearchDomain, DomainAdapter> = {
       { key: 'responsiblePerson', label: 'المسؤول', value: str(r.responsiblePerson) },
       { key: 'dealId', label: 'رقم الصفقة', value: str(r.dealId), idLevel: 'business' },
       { key: 'employeeName', label: 'اسم الموظف', value: employeeNameOf(r, ctx) },
+      ...evidenceUrlFields(r, 'none'),
     ],
     project: (r, ctx) => ({
       title: str(r.customerName) || 'شكوى عميل',
@@ -197,6 +240,7 @@ export const SEARCH_ADAPTERS: Record<SearchDomain, DomainAdapter> = {
       { key: 'title', label: 'العنوان', value: str(r.title) },
       { key: 'problemDescription', label: 'وصف المشكلة', value: str(r.problemDescription) },
       { key: 'department', label: 'القسم', value: str(r.department) },
+      ...capaEvidenceUrlFields(r),
     ],
     project: (r) => ({
       title: truncate(str(r.title) || 'حالة CAPA'),
@@ -215,6 +259,7 @@ export const SEARCH_ADAPTERS: Record<SearchDomain, DomainAdapter> = {
       { key: 'detailedDescription', label: 'التفاصيل', value: str(r.detailedDescription) },
       { key: 'employeeName', label: 'اسم الموظف', value: employeeNameOf(r, ctx) },
       { key: 'followUpType', label: 'نوع المتابعة', value: str(r.followUpType) },
+      ...evidenceUrlFields(r, 'followup'),
     ],
     project: (r, ctx) => ({
       title: truncate(str(r.subject) || 'متابعة'),

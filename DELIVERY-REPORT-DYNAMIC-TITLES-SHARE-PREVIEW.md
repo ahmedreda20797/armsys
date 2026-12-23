@@ -37,6 +37,7 @@
 - `src/lib/sharing/share-links.ts` — `buildShareLink` now emits the **query format** `…/?share=entity/id` (crawler-visible); new `parseShareSearch`/`parseShareIntent`; `stripShareIntentFromUrl` strips the query param (preserving others) **and** legacy fragments; `parseShareHash` kept for backward compatibility.
 - `src/components/sharing/ShareLinkReceiver.tsx` — consumes `parseShareIntent` (query first, legacy fragment fallback) and strips both.
 - `src/lib/sharing/__tests__/share-links.test.ts` — updated for the query format + backward-compat coverage.
+- `src/lib/__tests__/connect-floating-nav.test.ts`, `settings-consolidation.test.ts`, `smart-quality-report-ui.test.ts` — three source-contract tests pointed at the relocated router (`AppRoot.tsx`) + an added `<AppRoot />` wiring assertion (see §7).
 
 **Untouched (deliberately):** all authorization modules (`verify-permission`, `lib/scope`, `share-records.ts`), `middleware.ts`, Connect messaging, navigation architecture, all module pages, the share dialog's behavior (its links simply change format), Firebase config.
 
@@ -94,14 +95,14 @@ All 14 registered entities work generically (titles via the registry): `qualityD
 
 **Full suite (final run, my tree):** see the summary table in §7.1. **The remaining failures are exactly the pre-existing set verified against a clean-HEAD baseline** (evidence UI ×4, evidence storage/projection ×5, notification-stats POLL tier ×2, search `useRecordHighlight` source-regex, `find-user-by-email.mts`) — none in files touched by this task.
 
-### 7.1 Final full-suite comparison
+### 7.1 Final full-suite comparison (both runs actually executed)
 
-| | Tests | Pass | Fail | Skipped |
-|---|---|---|---|---|
-| Clean HEAD baseline (temporary worktree, prior task) | 3,847 + 119 | 3,834 + 117 | 13 + 2 | 0 |
-| Final run with this task | _filled from the final run log_ | | | |
+| | Tests | Pass | Fail |
+|---|---|---|---|
+| Clean HEAD baseline (temporary git worktree) | 3,847 + 119 | 3,834 + 117 | 13 + 2 |
+| **Final run with this task** | **3,922 + 119** | **3,915 + 117** | **7 + 2** |
 
-(Every failing test name in the final run is present in the baseline list above; no new names.)
+A name-by-name diff of the final run's failures against the baseline list is **empty** (the only textual difference is the worktree path prefix on `find-user-by-email.test.mts` — the same file). The baseline's extra `.env.example` placeholder failures do not reproduce in the project tree (environment-dependent, unrelated). **No regression remains from this task.**
 
 ## 8. TypeScript and ESLint Results
 

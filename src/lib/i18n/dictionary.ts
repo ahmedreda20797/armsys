@@ -234,6 +234,7 @@ export const DICTIONARY = {
   'search.showAllDomains': { ar: 'عرض النتائج في كل الأقسام', en: 'Show results across all sections' },
   'search.openRecord': { ar: 'فتح السجل', en: 'Open record' },
   'search.goToPage': { ar: 'الانتقال إلى الصفحة', en: 'Go to page' },
+  'search.evidenceMatch': { ar: 'مطابقة في رابط الدليل', en: 'Matched via evidence link' },
   'search.hintsBar': { ar: '↑↓ للتنقل · Enter للفتح · Esc للإغلاق', en: '↑↓ to navigate · Enter to open · Esc to close' },
   'search.close': { ar: 'إغلاق', en: 'Close' },
   'search.error': { ar: 'تعذر إتمام البحث. حاول مرة أخرى.', en: 'Search failed. Try again.' },
