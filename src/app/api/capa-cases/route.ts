@@ -5,6 +5,8 @@ import { asScopeViewer, employeeInScope, authScopeViewer, filterRowsByEmployeeSc
 import { createSmartNotification } from '@/lib/rules-engine';
 import { dispatchAutomationEvent } from '@/lib/automation/event-bridge';
 import { isOverdueCAPA, capaOverdueDays, capaDueDateMs, isClosedCAPA, CAPA_SLA_DAYS } from '@/lib/metrics';
+// §URL-EVIDENCE-MODULES — evidence links join the server-side `search`
+import { matchesEvidenceUrl } from '@/lib/search/search-url';
 import type { CAPACase } from '@/types';
 
 const SLA_DAYS = CAPA_SLA_DAYS;
@@ -72,11 +74,15 @@ export async function GET(request: NextRequest) {
     if (employeeId) records = records.filter((r) => r.employeeId === employeeId);
     if (search) {
       const lowerSearch = search.toLowerCase();
+      // §URL-EVIDENCE-MODULES — evidence links (canonical items + legacy
+      // correctiveEvidence/attachments) match through the shared
+      // canonicalizer; rows are already in memory — zero additional reads.
       records = records.filter(
         (r) =>
           r.title.toLowerCase().includes(lowerSearch) ||
           r.capaId.toLowerCase().includes(lowerSearch) ||
-          (r.problemDescription || '').toLowerCase().includes(lowerSearch)
+          (r.problemDescription || '').toLowerCase().includes(lowerSearch) ||
+          matchesEvidenceUrl(r, 'capa', search)
       );
     }
 

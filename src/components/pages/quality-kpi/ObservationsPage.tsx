@@ -54,6 +54,8 @@ import { latestApprovalDecision } from '@/lib/approvals/approval-history';
 // §EVIDENCE-ITEMS — unified evidence collection UI + model helpers
 import { EvidenceCollectionInput, EvidenceItemsView } from '@/components/shared/evidence';
 import { isCompleteEvidenceItem, normalizeEvidenceItems } from '@/lib/evidence-items';
+// §URL-EVIDENCE-MODULES — evidence links join the existing search field
+import { matchesEvidenceUrl } from '@/lib/search';
 import type { EvidenceItem } from '@/types';
 import { useEmployees } from '@/hooks/use-queries';
 import { usePageState } from '@/hooks/use-page-state';
@@ -226,7 +228,9 @@ export default function ObservationsPage() {
 
   const categoriesList = Array.isArray(categories) ? categories : [];
 
-  // Client-side search (supplements server filters)
+  // Client-side search (supplements server filters). §URL-EVIDENCE —
+  // evidence links participate through the SAME canonicalization as
+  // Global Search (storage untouched, no extra reads).
   const filtered = useMemo(() => {
     if (!search.trim()) return obsList;
     const q = search.toLowerCase();
@@ -234,7 +238,8 @@ export default function ObservationsPage() {
       o.employeeName?.toLowerCase().includes(q) ||
       o.notes?.toLowerCase().includes(q) ||
       o.type?.toLowerCase().includes(q) ||
-      o.categoryName?.toLowerCase().includes(q),
+      o.categoryName?.toLowerCase().includes(q) ||
+      matchesEvidenceUrl(o, 'required-string', search),
     );
   }, [obsList, search]);
 

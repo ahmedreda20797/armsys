@@ -39,6 +39,8 @@ import { Textarea } from '@/components/ui/textarea';
 // §EVIDENCE-ITEMS — unified evidence collection + read-only view
 import { EvidenceCollectionInput, EvidenceSummaryButton } from '@/components/shared/evidence';
 import { isCompleteEvidenceItem, normalizeEvidenceItems } from '@/lib/evidence-items';
+// §URL-EVIDENCE-MODULES — evidence links join the existing search field
+import { matchesEvidenceUrl } from '@/lib/search';
 import type { EvidenceItem } from '@/types';
 import {
   Banknote,
@@ -366,10 +368,12 @@ export default function HrDeductionsPage() {
   // Filtering — Milestone 7 §13: the period filter (month) applies to
   // BOTH sections; 'all' shows every month. Calculations untouched.
   const filtered = deductions.filter((d) => {
+    // §URL-EVIDENCE — evidence links match through the shared canonicalizer.
     const matchesSearch =
       (d.employeeName || '').toLowerCase().includes(search.toLowerCase()) ||
       d.month.includes(search) ||
-      d.type.includes(search);
+      d.type.includes(search) ||
+      matchesEvidenceUrl(d, 'none', search);
     const matchesStatus = statusFilter === 'all' || d.status === statusFilter;
     const matchesMonth = monthFilter === 'all' || d.month === monthFilter;
     return matchesSearch && matchesStatus && matchesMonth;

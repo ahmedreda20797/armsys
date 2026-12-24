@@ -28,6 +28,12 @@ export {
   EVIDENCE_FIELD_LABEL,
   canonicalEvidenceUrlCore,
   MIN_EVIDENCE_TERM_LENGTH,
+  matchesEvidenceUrl,
+  evidenceUrlCoresOfRecord,
+  type EvidenceLegacyKind,
+  type EvidenceUrlSearchableRecord,
 } from './search-url';
+
+export { sanitizeSearchApiResponse } from './search-response';
 
 export { buildSearchNavigation, type SearchNavigationIntent } from './search-navigation';

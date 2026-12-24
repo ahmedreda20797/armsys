@@ -29,6 +29,8 @@ import {
 import { Textarea } from '@/components/ui/textarea';
 import { EvidenceCollectionInput, EvidenceSummaryButton } from '@/components/shared/evidence';
 import { isCompleteEvidenceItem, normalizeEvidenceItems } from '@/lib/evidence-items';
+// §URL-EVIDENCE-MODULES — evidence links join the existing search field
+import { matchesEvidenceUrl } from '@/lib/search';
 import { formatEvidenceItemsForCopy } from '@/lib/evidence/presentation';
 import type { EvidenceItem } from '@/types';
 import { Archive,
@@ -548,7 +550,11 @@ export default function QualityPage() {
   const filtered = deductions.filter((d) => {
     const name = d.employee?.name?.toLowerCase() || '';
     const desc = d.description?.toLowerCase() || '';
-    const matchesSearch = name.includes(search.toLowerCase()) || desc.includes(search.toLowerCase());
+    // §URL-EVIDENCE — evidence links match through the shared canonicalizer.
+    const matchesSearch =
+      name.includes(search.toLowerCase()) ||
+      desc.includes(search.toLowerCase()) ||
+      matchesEvidenceUrl(d, 'nullable-string', search);
     const matchesMonth = monthFilter && monthFilter !== 'all'
       ? d.month === monthFilter
       : true;

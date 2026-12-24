@@ -45,11 +45,12 @@ import {
   EVIDENCE_FIELD_LABEL,
   canonicalEvidenceUrlCore,
   buildSearchNavigation,
-  type SearchApiResponse,
+  sanitizeSearchApiResponse,
   type SearchDomain,
   type SearchResult,
   type SearchResultGroup,
 } from '@/lib/search';
+import { translateUIText } from '@/lib/i18n/ui-text';
 
 // ── domain icons ────────────────────────────────────────────────
 
@@ -136,6 +137,48 @@ interface FlatRow {
 }
 
 // ══════════════════════════════════════════════════════════════
+//  §SEARCH-CONTAINMENT — render boundary around the WHOLE panel.
+//  The application has no root error boundary: an unexpected error
+//  inside the search UI (malformed payload, future regression) would
+//  unmount the entire app to a blank screen. The boundary degrades
+//  the panel to its collapsed icon; clicking it remounts a fresh
+//  panel — retry without reloading the application.
+// ══════════════════════════════════════════════════════════════
+
+class SearchErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { crashed: boolean }
+> {
+  state: { crashed: boolean } = { crashed: false };
+
+  static getDerivedStateFromError(): { crashed: boolean } {
+    return { crashed: true };
+  }
+
+  componentDidCatch(error: unknown): void {
+    // Containment log — structural only, never record contents (spec §37).
+    console.error('[global-search] panel crashed; contained (retry available)', error);
+  }
+
+  private reset = (): void => this.setState({ crashed: false });
+
+  render(): React.ReactNode {
+    if (!this.state.crashed) return this.props.children;
+    return (
+      <button
+        type="button"
+        onClick={this.reset}
+        aria-label={translateUIText('البحث في Qnalys')}
+        title={translateUIText('البحث في Qnalys')}
+        className="group flex items-center justify-center size-9 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/50 shrink-0"
+      >
+        <Search className="h-[18px] w-[18px] shrink-0" />
+      </button>
+    );
+  }
+}
+
+// ══════════════════════════════════════════════════════════════
 //  GlobalSearch — §HEADER-SEARCH + §SEARCH-SINGLE-INPUT
 //
 //  COLLAPSED: one magnifying-glass icon in the header flow.
@@ -143,10 +186,10 @@ interface FlatRow {
 //  is THE single search input (autofocused). The results panel
 //  anchors below the field (Radix Popover; collision detection keeps
 //  it inside the viewport); outside click / ESC collapse it.
-//  Ctrl+K toggles.
+//  Ctrl+K toggles. Rendered inside §SEARCH-CONTAINMENT.
 // ══════════════════════════════════════════════════════════════
 
-export function GlobalSearch() {
+function GlobalSearchPanel() {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
@@ -156,6 +199,9 @@ export function GlobalSearch() {
   const [recents, setRecents] = useState<string[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
+  /** §SEARCH-CONTAINMENT — bumped by the error-state retry button to
+   *  re-run the SAME query without collapsing the panel. */
+  const [retryNonce, setRetryNonce] = useState(0);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -236,9 +282,13 @@ export function GlobalSearch() {
           setActiveIndex(-1);
           return;
         }
-        const data = (await res.json()) as SearchApiResponse;
+        // §SEARCH-CONTAINMENT — the payload is re-validated against the
+        // strict response contract before it can reach React; an
+        // unexpected shape degrades to fewer results, never to a render
+        // exception (non-JSON bodies still land in the catch below).
+        const data: unknown = await res.json();
         if (abortRef.current !== controller) return;
-        setGroups(Array.isArray(data.groups) ? data.groups : []);
+        setGroups(sanitizeSearchApiResponse(data).groups);
         setError(null);
         setHasSearched(true);
         setActiveIndex(-1);
@@ -255,7 +305,7 @@ export function GlobalSearch() {
     }, SEARCH_DEBOUNCE_MS);
 
     return () => clearTimeout(timer);
-  }, [open, query, domainFilter]);
+  }, [open, query, domainFilter, retryNonce]);
 
   // ── flat row model in exact DOM order ─────────────────────────
   const { rows, selectable } = useMemo<{
@@ -476,7 +526,16 @@ export function GlobalSearch() {
           )}
 
           {!loading && error && (
-            <div className="px-4 py-8 text-center text-sm text-slate-400">{error}</div>
+            <div className="px-4 py-8 text-center text-sm text-slate-400">
+              <div>{error}</div>
+              <button
+                type="button"
+                onClick={() => setRetryNonce((n) => n + 1)}
+                className="mt-2 rounded-md border border-slate-700/60 bg-slate-800/80 px-3 py-1 text-xs text-slate-200 hover:bg-slate-700/80 transition-colors"
+              >
+                {t('search.retry')}
+              </button>
+            </div>
           )}
 
           {showIdleState && recents.length === 0 && (
@@ -627,5 +686,19 @@ export function GlobalSearch() {
         </div>
       </PopoverContent>
     </Popover>
+  );
+}
+
+/**
+ * §SEARCH-CONTAINMENT — the exported panel. The boundary must be an
+ * ANCESTOR of the component it protects (React routes a render error
+ * to the nearest ancestor boundary), so a throw inside the panel's
+ * own body — hooks included — is contained here, never at the app root.
+ */
+export function GlobalSearch() {
+  return (
+    <SearchErrorBoundary>
+      <GlobalSearchPanel />
+    </SearchErrorBoundary>
   );
 }

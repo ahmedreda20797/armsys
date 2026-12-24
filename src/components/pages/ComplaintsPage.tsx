@@ -9,6 +9,8 @@ import { useRecordHighlight } from '@/hooks/use-record-highlight';
 // §EVIDENCE-ITEMS — unified evidence collection + display
 import { EvidenceCollectionInput, EvidenceSummaryButton } from '@/components/shared/evidence';
 import { isCompleteEvidenceItem, normalizeEvidenceItems } from '@/lib/evidence-items';
+// §URL-EVIDENCE-MODULES — evidence links join the existing search field
+import { matchesEvidenceUrl } from '@/lib/search';
 import type { EvidenceItem } from '@/types';
 import {
   useComplaints,
@@ -376,11 +378,13 @@ export default function ComplaintsPage() {
   // Filtered complaints
   const filtered = useMemo(() => {
     return complaints.filter((c) => {
+      // §URL-EVIDENCE — evidence links match through the shared canonicalizer.
       const matchesSearch =
         !search ||
         c.customerName?.toLowerCase().includes(search.toLowerCase()) ||
         c.description?.toLowerCase().includes(search.toLowerCase()) ||
-        c.dealId?.toLowerCase().includes(search.toLowerCase());
+        c.dealId?.toLowerCase().includes(search.toLowerCase()) ||
+        matchesEvidenceUrl(c, 'none', search);
 
       const matchesEmployee =
         employeeFilter === 'all' || c.employeeId === employeeFilter;

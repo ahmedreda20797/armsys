@@ -15,6 +15,8 @@ import {
   sanitizeEvidenceItems,
   stampEvidenceItems,
 } from '@/lib/evidence-items';
+// §URL-EVIDENCE-MODULES — evidence links join the server-side `q` search
+import { matchesEvidenceUrl } from '@/lib/search/search-url';
 import { deleteEvidenceObjects, promoteEvidenceImages } from '@/lib/evidence-storage';
 import { FirebaseConfigError } from '@/lib/firebase-server';
 import type { EvidenceItem } from '@/types';
@@ -128,12 +130,16 @@ export async function GET(request: NextRequest) {
     // §P1-FIX — server-side search across the stored text fields the
     // page searched client-side (subject, description, employee name,
     // employee id). Post-scope in-memory: no extra reads.
+    // §URL-EVIDENCE-MODULES — evidence links (canonical items + legacy
+    // evidence/attachments) match through the shared canonicalizer; the
+    // rows are already held in memory, so zero additional reads.
     if (q) {
       records = records.filter((r: any) =>
         String(r.subject ?? '').toLowerCase().includes(q)
         || String(r.detailedDescription ?? '').toLowerCase().includes(q)
         || String(r.employeeName ?? '').toLowerCase().includes(q)
-        || String(r.employeeId ?? '').toLowerCase().includes(q));
+        || String(r.employeeId ?? '').toLowerCase().includes(q)
+        || matchesEvidenceUrl(r, 'followup', q));
     }
 
     // §5.2 Phase 3 — TEAM filter: the REAL org-team label through the

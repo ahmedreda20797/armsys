@@ -34,7 +34,7 @@ Exactly the six search domains that both (a) are registered search domains and (
 - `search-service.ts` — one line in the query pipeline: terms map through `evidenceUrlTerms` before matching. No new reads, no second pass.
 - `search-request.ts` — URL-shaped queries get an extended length cap (`MAX_URL_QUERY_LENGTH = MAX_EVIDENCE_URL_LENGTH` = 2000); regular queries keep the 100-char cap.
 - `index.ts` (barrel) — exports the label constant + canonicalizer for the client.
-- `GlobalSearch.tsx` — 🔗 indicator chip when `matchedFields` contains `EVIDENCE_FIELD_LABEL`; recent-search redaction (`canonicalEvidenceUrlCore(query) ?? query` — scheme/query-string/fragment never persisted to localStorage). **Hotfix during delivery:** the row-model `useMemo` push closure referenced the outer destructured `selectable` while the factory that initializes it was still running — a TDZ `ReferenceError` crashing the panel on any render with recents/results. The line predates this work (commit `dc28256`, 2026-09-18; not touched by this session's diff); this session's edit to the file forced the recompile that surfaced it. Fixed to read the local `sel.length` (identical semantics) + regression-pin test.
+- `GlobalSearch.tsx` — 🔗 indicator chip when `matchedFields` contains `EVIDENCE_FIELD_LABEL`; recent-search redaction (`canonicalEvidenceUrlCore(query) ?? query` — scheme/query-string/fragment never persisted to localStorage). **Hotfix during delivery (TDZ crash in the search panel):** the row-model `useMemo` push closure referenced the outer destructured `selectable` while the factory that initializes it was still running — a `ReferenceError` («Cannot access 'selectable' before initialization») thrown on any render with recent searches or results. **Origin and impact:** the destructuring and the reference were introduced together in commit `dc28256` (2026-09-18), and the same pattern is present in the compiled production artifact `.next-prodbuild` (built 2026-11-20). The crash therefore predates this work and was already live: any search that returned at least one result (or opened with recent searches) threw. Builds made before the fix carry the same defect (verified in the Nov 20 artifact's compiled code; that bundle itself was not executed). Fixed to read the local `sel.length` (identical semantics: selectable rows re-assign the same index, headings never consume it) + regression-pin test. Verified by executing the real factory extracted from both revisions: `ae5710f` throws in both the recents and the results scenario; `HEAD` returns the correct row counts (4 rows / 3 selectable and 6 / 4).
 - `i18n/dictionary.ts` — one key: `search.evidenceMatch` (ar + en).
 
 ## 4. How evidence URL matching works
@@ -84,12 +84,17 @@ Combined run with the pre-existing suites (`global-search.test.ts`, `phase63-dee
 
 ## 10. Manual testing instructions
 
+0. **If the app answers a plain `500 Internal Server Error` on every route** (including `/favicon.ico`) and the dev server has been running for a long time or the machine has slept: the `next dev` process is wedged, not the code — nothing reaches the log or trace. Restart `npm run dev`. (Observed 2026-12-24 on a server process running since 2026-11-16, after the machine resumed from sleep.)
 1. Open any module above and edit a record (e.g. a quality observation); add evidence of type **رابط** with `https://docs.example.com/quality/evidence/12345`.
 2. Press `Ctrl+K`, paste the complete URL → the observation appears, labeled «ملاحظة جودة», with a 🔗 chip and «فتح السجل»; Enter navigates and highlights the row exactly as text-search results do.
 3. Repeat with `docs.example.com`, `quality/evidence`, `12345`, and a re-cased/`?utm=x#top` variant — all find the same record.
 4. Paste the URL with a fake token appended (`?token=abc`) → still found; searching just `abc` finds nothing.
 5. English UI: the chip tooltip reads "Matched via evidence link"; the recent-searches entry shows the stripped core (no scheme/query/fragment).
 6. Sign in as a user whose employee scope excludes the record's employee (or without the module permission) and paste the same URL → no results for that domain, no hints.
+
+## Action required — rebuild deployed environments
+
+The TDZ hotfix exists in source only. Every build produced before it — including the Nov 20 production build — contains the search-panel crash. **Rebuild and redeploy** for the fix (and the evidence-link search) to reach any deployed environment.
 
 ## Safeguards honored
 
