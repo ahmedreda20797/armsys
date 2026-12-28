@@ -32,6 +32,7 @@
 
 import type { EmployeePerformanceDataset, MonthlyCount } from '@/lib/performance-intelligence/types';
 import type { HrEmployeeDecisionReport } from '@/lib/hr-decision/types';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
 
 // ─────────────────────────────────────────────────────────────
 //  Input
@@ -81,9 +82,11 @@ export interface ExecutiveSummaryFacts {
   missingComponents: Array<{ componentId: string; name: string; weight: number }>;
   availableWeight: number | null;
   rowStatus: string;
-  /** Canonical risk-engine result (null when the section is withheld). */
+  /** Legacy risk-engine result (risk-v1). Meaning unchanged. */
   riskScore: number | null;
   riskLevel: string | null;
+  /** The canonical risk-v2 assessment (null = unavailable — never "no risk"). */
+  riskAssessment: RiskAssessmentSummary | null;
   decisionStatus: string | null;
   /** §3 EXECUTIVE HEADER — Closed During Period (DEAL_CLOSED dimension,
    *  dealClosedAt, ANY current status — historical closures survive
@@ -979,6 +982,14 @@ export function buildExecutiveSummaryFacts(input: QualityIntelligenceInput): Exe
     rowStatus: kpi.rowStatus,
     riskScore: decision?.executive.riskScore ?? null,
     riskLevel: decision?.executive.riskLevel ?? null,
+    /**
+     * The canonical risk-v2 assessment (docs/RISK-METHODOLOGY.md §11)
+     * — status / classification / index / confidence for the frame
+     * ending at the reported month. null = unavailable or the
+     * decision section is withheld. Carried BESIDE the legacy
+     * riskScore/riskLevel until risk-v2 is validated.
+     */
+    riskAssessment: decision?.executive.riskAssessment ?? null,
     decisionStatus: decision?.executive.status ?? null,
     closedDuringPeriod: dataset.deals.closedWithEmployeeInPeriod,
     currentDeals: dataset.deals.statusAllTime.upcoming + dataset.deals.statusAllTime.in_progress,
@@ -1188,7 +1199,12 @@ export function buildDataQualityIntel(input: QualityIntelligenceInput): DataQual
     {
       source: 'risk',
       availability: decision ? 'available' : 'withheld',
-      periodCount: decision?.executive.riskScore ?? null,
+      // §11 — a COUNT of the contributing records, never the risk
+      // score: the verified employee-attributable incidents the
+      // canonical assessment counts in its frame. null when the v2
+      // engine could not run (the score lives in the report's own
+      // risk fields, never masquerading as a record count).
+      periodCount: decision?.executive.riskAssessment?.incidentCount ?? null,
     },
   ];
 

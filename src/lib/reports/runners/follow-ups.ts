@@ -64,6 +64,16 @@ import { applyEmployeeScope } from '../scope';
 import type { ResolvedReportRequest } from '../scope';
 import { loadEmployeeOrgRefs, employeeMatchesSearch, type EmployeeOrgRef } from '../employee-org';
 import type { ReportDataModeInfo, ReportRunnerResult } from '../types';
+// ── risk-v2 (docs/RISK-METHODOLOGY.md §11) — carried beside the
+//    legacy follow-up-domain scores. The canonical classification and
+//    pending-verification count describe the CURRENT 3-month frame of
+//    the report's own population; the legacy riskScore/riskLevel rows
+//    are UNCHANGED. ──
+import { loadConsumerRiskAssessments, type ConsumerRiskResult } from '@/lib/risk-assessment/data/consumer';
+import { monthKeyOfDate } from '@/lib/risk-assessment/frame';
+import { CONFIG_FINGERPRINT, RISK_CONSUMER_AUTHORITY } from '@/lib/risk-assessment/methodology.v2';
+import type { RiskConsumerAuthority } from '@/lib/risk-assessment/consumer';
+import type { AssessmentMode, AssessmentStatus, RiskClassification } from '@/lib/risk-assessment/types';
 
 export const FOLLOW_UPS_SOURCE = 'followUps';
 
@@ -487,8 +497,71 @@ export interface FollowUpsInsight {
   message: string;
 }
 
+// ─────────────────────────────────────────────────────────────
+//  risk-v2 block (§11) — the canonical classification of the report's
+//  own population, carried BESIDE the legacy follow-up-domain scores.
+//  Counts are over PEOPLE (duplicate records collapse); a non-assessed
+//  person has no classification and is never read as "low".
+// ─────────────────────────────────────────────────────────────
+
+export interface FollowUpsRiskAssessmentBlock {
+  methodologyVersion: string;
+  configFingerprint: string;
+  assessmentMode: AssessmentMode | null;
+  frame: { from: string; to: string; months: readonly string[] } | null;
+  /** Over ASSESSED people only. */
+  byClassification: { low: number; medium: number; high: number; critical: number };
+  /** People with an engine result but no classification. */
+  notAssessed: number;
+  /** People awaiting verification (PENDING_VERIFICATION). */
+  pendingVerification: number;
+  /** Employee RECORD id → canonical result (every record of a person maps alike). */
+  byEmployeeId: Record<string, { status: AssessmentStatus; classification: RiskClassification | null; index: number | null }>;
+}
+
+/**
+ * Pure projection of the canonical loader result over the report's
+ * employee ids. null when the engine did not run (the block is then
+ * absent — never an empty claim).
+ */
+export function summarizeFollowUpsRiskAssessment(
+  loaded: ConsumerRiskResult,
+  employeeIds: ReadonlyArray<string>,
+): FollowUpsRiskAssessmentBlock | null {
+  if (!loaded.available) return null;
+  const byEmployeeId: FollowUpsRiskAssessmentBlock['byEmployeeId'] = {};
+  const byClassification = { low: 0, medium: 0, high: 0, critical: 0 };
+  let notAssessed = 0;
+  let pendingVerification = 0;
+  const seen = new Set<unknown>();
+  for (const id of employeeIds) {
+    const person = loaded.byEmployeeId.get(id);
+    if (!person) continue;
+    byEmployeeId[id] = { status: person.status, classification: person.classification, index: person.index };
+    if (seen.has(person)) continue; // one unit per person
+    seen.add(person);
+    if (person.status === 'PENDING_VERIFICATION') pendingVerification += 1;
+    if (person.status === 'ASSESSED' && person.classification) byClassification[person.classification] += 1;
+    else notAssessed += 1;
+  }
+  return {
+    methodologyVersion: loaded.methodologyVersion,
+    configFingerprint: CONFIG_FINGERPRINT,
+    assessmentMode: loaded.assessmentMode,
+    frame: loaded.frame
+      ? { from: loaded.frame.from, to: loaded.frame.to, months: [...loaded.frame.months] }
+      : null,
+    byClassification,
+    notAssessed,
+    pendingVerification,
+    byEmployeeId,
+  };
+}
+
 export interface FollowUpsReportAnalytics {
   scopeNote: string;
+  /** risk-v2 (§11) — null when the canonical engine did not run. */
+  riskAssessment: FollowUpsRiskAssessmentBlock | null;
   executive: {
     totalRecords: number;
     employees: number;
@@ -526,6 +599,8 @@ export function buildFollowUpsAnalytics(
   rows: ReadonlyArray<FollowUpReportRow>,
   groups: ReadonlyArray<FollowUpEmployeeReportRow>,
   resolved: ResolvedReportRequest,
+  riskAssessment: FollowUpsRiskAssessmentBlock | null = null,
+  riskAuthority: RiskConsumerAuthority = RISK_CONSUMER_AUTHORITY,
 ): FollowUpsReportAnalytics {
   const total = rows.length;
 
@@ -677,8 +752,9 @@ export function buildFollowUpsAnalytics(
     });
   }
 
-  return {
+  const analytics: FollowUpsReportAnalytics = {
     scopeNote: 'درجة المخاطر هنا = مخاطر المتابعات المحسوبة بالمحرك القانوني (computeRisk) من مدخلات المتابعات ضمن نطاق هذا التقرير فقط — وليست درجة المخاطر الإجمالية لمركز المخاطر.',
+    riskAssessment,
     executive: {
       totalRecords: total,
       employees: new Set(rows.map((r) => r.employeeId)).size,
@@ -698,6 +774,19 @@ export function buildFollowUpsAnalytics(
     resolutionByDepartment,
     insights,
   };
+
+  // §11 — the scope note is REWRITTEN only under the risk-v2 authority;
+  // under the shipped risk-v1 it stays byte-identical to today's text.
+  if (riskAuthority === 'risk-v2') {
+    analytics.scopeNote = riskAssessment
+      ? `التصنيف وعدد «بانتظار التحقق» هنا من التقييم المنهجي ${riskAssessment.methodologyVersion} للإطار ${riskAssessment.frame?.from ?? ''}..${riskAssessment.frame?.to ?? ''}: ` +
+        `${riskAssessment.byClassification.low + riskAssessment.byClassification.medium + riskAssessment.byClassification.high + riskAssessment.byClassification.critical} موظفاً مقيَّماً ` +
+        `(حرج ${riskAssessment.byClassification.critical} / مرتفع ${riskAssessment.byClassification.high} / متوسط ${riskAssessment.byClassification.medium} / منخفض ${riskAssessment.byClassification.low})، ` +
+        `${riskAssessment.pendingVerification} بانتظار التحقق، ${riskAssessment.notAssessed} بدون تقييم مقيَّم — ` +
+        'درجات المخاطر المعروضة بجانبها تبقى مخاطر المتابعات المحلية (computeRisk) ضمن نطاق هذا التقرير.'
+      : 'التقييم المنهجي risk-v2 غير متاح — العرض هنا هو مخاطر المتابعات المحلية المحسوبة بالمحرك القانوني (computeRisk) ضمن نطاق هذا التقرير فقط.';
+  }
+  return analytics;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -716,7 +805,27 @@ export async function runFollowUpsReport(
   const rows = filterFollowUpRecords(records, employees, resolved, typeLabels);
   const groups = groupFollowUpsByEmployee(rows);
   const summary = summarizeFollowUps(rows);
-  const analytics = buildFollowUpsAnalytics(rows, groups, resolved);
+
+  // ── risk-v2 (§11) — the canonical classification of the report's own
+  //    population (the people in the rows), in ONE engine pass. The
+  //    report scope IS the read boundary: only these people's records
+  //    can reach the result, so the block is viewer-independent. Never
+  //    throws — a failure leaves the block null (disclosed, never zero). ──
+  const scopedIds = [...new Set(rows.map((r) => r.employeeId))];
+  const riskAssessment = scopedIds.length > 0
+    ? summarizeFollowUpsRiskAssessment(
+        await loadConsumerRiskAssessments({
+          endMonth: monthKeyOfDate(new Date()),
+          now: new Date(),
+          employeeIds: scopedIds,
+          scope: { employeeRecordIds: new Set(scopedIds) },
+          logTag: 'reports/follow-ups',
+        }),
+        scopedIds,
+      )
+    : null;
+
+  const analytics = buildFollowUpsAnalytics(rows, groups, resolved, riskAssessment);
   const dataMode: ReportDataModeInfo = {
     dataMode: 'live',
     scopeLabel: resolved.period.label,

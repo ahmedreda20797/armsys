@@ -7,6 +7,8 @@
 
 import { isOverdue, getSLAInfo } from '@/lib/capa-helpers';
 import { SLA_DAYS } from '@/lib/capa-constants';
+import type { RiskConsumerAuthority } from '@/lib/risk-assessment/consumer';
+import { RISK_CONSUMER_AUTHORITY } from '@/lib/risk-assessment/methodology.v2';
 import type {
   OperationalEvent,
   PriorityScore,
@@ -60,11 +62,14 @@ export function getPriorityLevel(score: number): PriorityLevel {
 //  Factor Extraction — analyzes an event and returns contributing factors
 // ═══════════════════════════════════════════════════════════════
 
+/** Which engine the risk factors read — defaults to the shipped authority (§11). */
+const riskAuthority = (authority?: RiskConsumerAuthority): RiskConsumerAuthority => authority ?? RISK_CONSUMER_AUTHORITY;
+
 /**
  * Extract priority factors from an operational event.
  * Each factor contributes points based on the event's type and metadata.
  */
-function extractFactors(event: OperationalEvent): PriorityFactor[] {
+function extractFactors(event: OperationalEvent, authority?: RiskConsumerAuthority): PriorityFactor[] {
   const factors: PriorityFactor[] = [];
   const meta = event.metadata || {};
 
@@ -128,9 +133,14 @@ function extractFactors(event: OperationalEvent): PriorityFactor[] {
     }
   }
 
-  // ── Risk Score High (≥36 = critical threshold from Risk Center API) ──
+  // ── Risk Score High (legacy ≥36 = critical threshold from Risk Center API) ──
+  // STALE under risk-v2 (docs/RISK-METHODOLOGY.md §11): the classification
+  // factor above already carries the canonical result, and the event's
+  // "riskScore" is then the ordinal rank × 25 — an ordered class, never a
+  // quantity to multiply into priority points. Kept byte-for-byte under
+  // the shipped risk-v1 authority.
   const riskScore = (meta.riskScore as number) || 0;
-  if (riskScore >= 36) {
+  if (riskAuthority(authority) === 'risk-v1' && riskScore >= 36) {
     const cfg = FACTOR_CONFIGS.risk_score_high;
     const points = Math.min(Math.round(cfg.multiplier * Math.min(riskScore / 5, 10)), cfg.maxPoints);
     factors.push({ key: 'risk_score_high', label: `درجة مخاطر عالية (${riskScore})`, points, maxPoints: cfg.maxPoints });
@@ -153,8 +163,8 @@ function extractFactors(event: OperationalEvent): PriorityFactor[] {
  * Calculate the priority score for a single operational event.
  * Returns the event with its score, priority level, and contributing factors.
  */
-export function calculatePriorityScore(event: OperationalEvent): PriorityScore {
-  const factors = extractFactors(event);
+export function calculatePriorityScore(event: OperationalEvent, authority?: RiskConsumerAuthority): PriorityScore {
+  const factors = extractFactors(event, authority);
 
   // Sum all factor points (each already capped at its max)
   const score = Math.min(
@@ -295,9 +305,9 @@ export function getPriorityLabel(level: PriorityLevel): string {
 // ═══════════════════════════════════════════════════════════════
 
 /** Score and sort a batch of events by priority */
-export function scoreAndSortEvents(events: OperationalEvent[]): PriorityScore[] {
+export function scoreAndSortEvents(events: OperationalEvent[], authority?: RiskConsumerAuthority): PriorityScore[] {
   return events
-    .map(calculatePriorityScore)
+    .map((e) => calculatePriorityScore(e, authority))
     .sort((a, b) => comparePriority(
       { priority: a.priorityLevel, score: a.score, dueDate: a.event.metadata.dueDate as string },
       { priority: b.priorityLevel, score: b.score, dueDate: b.event.metadata.dueDate as string }

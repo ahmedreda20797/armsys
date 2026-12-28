@@ -7,6 +7,7 @@ import { usePermissions } from '@/hooks/usePermissions';
 import { useAppStore } from '@/lib/store';
 import EmployeeLink from '@/components/shared/EmployeeLink';
 import { getPriorityVisual, getPriorityLabel, countByPriority } from '@/lib/aocc/priority-engine';
+import { AOCC_RISK_STATUS_LABELS, aoccRiskAuthority, aoccRiskRowFromCorrelation, aoccEffectiveRiskLevel } from '@/lib/aocc/risk-authority';
 import type {
   PriorityLevel,
   PriorityVisual,
@@ -858,7 +859,28 @@ export const AoccEmployeeWatchlist = memo(function AoccEmployeeWatchlist({
     >
       <div className="space-y-2 p-1">
         {employees.map((emp) => {
-          const riskStyle = RISK_LEVEL_STYLES[emp.riskLevel] || RISK_LEVEL_STYLES.medium;
+          // risk-v2 (§11) — the canonical classification of an ASSESSED result;
+          // a non-assessed employee keeps the neutral style and shows "—".
+          const authority = aoccRiskAuthority();
+          const canonicalRow = aoccRiskRowFromCorrelation(emp);
+          const effectiveLevel = aoccEffectiveRiskLevel(emp.riskLevel, canonicalRow, authority);
+          // A non-assessed (or engine-less) employee under risk-v2 shows its
+          // STATUS in a neutral style — never a level such as "متوسط".
+          const unassessedUnderV2 = authority === 'risk-v2' && effectiveLevel === null;
+          const riskStyle = unassessedUnderV2
+            ? {
+                bg: 'bg-slate-500/15',
+                text: 'text-slate-400',
+                label: canonicalRow
+                  ? (AOCC_RISK_STATUS_LABELS[canonicalRow.status] ?? canonicalRow.status)
+                  : 'غير مقيَّم',
+              }
+            : RISK_LEVEL_STYLES[effectiveLevel ?? 'medium'] || RISK_LEVEL_STYLES.medium;
+          const riskNumber = authority === 'risk-v1' || !canonicalRow
+            ? String(emp.riskScore)
+            : canonicalRow.status === 'ASSESSED' && canonicalRow.index !== null
+              ? String(canonicalRow.index)
+              : '—';
           const hasCritical = emp.operationalStatus === 'critical';
           return (
             <div
@@ -882,7 +904,7 @@ export const AoccEmployeeWatchlist = memo(function AoccEmployeeWatchlist({
                     {riskStyle.label}
                   </Badge>
                   <span className={cn('text-sm font-bold tabular-nums', riskStyle.text)}>
-                    {emp.riskScore}
+                    {riskNumber}
                   </span>
                 </div>
               </div>

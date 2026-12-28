@@ -31,6 +31,11 @@ import type {
 } from '@/lib/performance-intelligence';
 import { buildHrEmployeeDecisionReport, buildHrEmployeeOpsFacts, buildHrTeamDecisionReport } from './report';
 import type { HrEmployeeDecisionReport, HrTeamDecisionReport } from './types';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
+import {
+  loadConsumerRiskAssessments,
+  type ConsumerRiskScope,
+} from '@/lib/risk-assessment/data/consumer';
 
 export interface GetHrEmployeeDecisionInput {
   employeeId: string;
@@ -55,6 +60,20 @@ export interface GetHrEmployeeDecisionInput {
   loadHrDeductions?: (employeeId: string) => Promise<EmployeeHrDeductionRecord[]>;
   /** kpiSettings reader override (tests); defaults to getKpiSettings. */
   loadTargetScore?: () => Promise<number>;
+  /**
+   * The canonical risk-v2 assessment (docs/RISK-METHODOLOGY.md §11),
+   * pre-built by a caller that already holds it (Employee 360, the
+   * team aggregate). Omitted → the service loads it for the frame
+   * ending at `monthKey`; explicit null → do not load.
+   */
+  riskAssessment?: RiskAssessmentSummary | null;
+  /**
+   * The viewer's authorized employee scope for that load (M0.5).
+   * Defaults to the employee's OWN record — exactly the records this
+   * service reads through its loaders — so a wider scope is never
+   * assumed on the caller's behalf.
+   */
+  riskScope?: ConsumerRiskScope;
 }
 
 /** Default HR-deduction reader — ONE cached read, filtered in memory. */
@@ -102,6 +121,20 @@ export async function getHrEmployeeDecisionReport(
 
   const hrMonth = buildHrMonthSummary(input.monthKey, hrRecords);
 
+  // risk-v2 — the canonical assessment for the frame ending at the
+  // reported month. It never throws and never fails the report: when
+  // it cannot be computed the report carries null (unavailable —
+  // never "no risk") and the legacy risk fields stand alone.
+  const riskAssessment = input.riskAssessment !== undefined
+    ? input.riskAssessment
+    : (await loadConsumerRiskAssessments({
+        endMonth: input.monthKey,
+        now,
+        employeeIds: [input.employeeId],
+        scope: input.riskScope ?? { employeeRecordIds: new Set([input.employeeId]) },
+        logTag: 'hr-decision',
+      })).byEmployeeId.get(input.employeeId) ?? null;
+
   return buildHrEmployeeDecisionReport({
     monthKey: input.monthKey,
     targetScore: settings,
@@ -110,6 +143,7 @@ export async function getHrEmployeeDecisionReport(
     capaCases: capaSplit.primary,
     hrMonth,
     now,
+    riskAssessment,
   });
 }
 
@@ -137,6 +171,8 @@ export interface GetHrTeamDecisionInput {
   loaders?: PerformanceIntelligenceLoaders;
   loadHrDeductions?: (employeeId: string) => Promise<EmployeeHrDeductionRecord[]>;
   loadTargetScore?: () => Promise<number>;
+  /** The viewer's authorized employee scope for the risk-v2 load (default: the given ids). */
+  riskScope?: ConsumerRiskScope;
 }
 
 /**
@@ -152,6 +188,20 @@ export async function getHrTeamDecisionReport(
   }
   const now = input.now ?? new Date();
 
+  // risk-v2 — ONE population pass for the whole authorized population
+  // (never one per employee). Each report then carries its own
+  // summary; a v2 failure leaves every riskAssessment null.
+  const riskScope: ConsumerRiskScope = input.riskScope ?? {
+    employeeRecordIds: new Set(input.employeeIds),
+  };
+  const risk = await loadConsumerRiskAssessments({
+    endMonth: input.monthKey,
+    now,
+    employeeIds: input.employeeIds,
+    scope: riskScope,
+    logTag: 'hr-decision/team',
+  });
+
   const results = await Promise.all(
     input.employeeIds.map(async (employeeId) =>
       getHrEmployeeDecisionReport({
@@ -162,6 +212,8 @@ export async function getHrTeamDecisionReport(
         loaders: input.loaders,
         loadHrDeductions: input.loadHrDeductions,
         loadTargetScore: input.loadTargetScore,
+        riskAssessment: risk.byEmployeeId.get(employeeId) ?? null,
+        riskScope,
       }),
     ),
   );

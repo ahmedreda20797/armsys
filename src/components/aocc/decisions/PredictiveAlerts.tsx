@@ -66,7 +66,7 @@ export const PredictiveAlerts = memo(function PredictiveAlerts({
   }, [navigateTo]);
 
   // ── Summary stats ──
-  const highProbability = alerts.filter((a) => a.probability >= 75).length;
+  const highStrength = alerts.filter((a) => a.signalStrength >= 75).length;
 
   return (
     <DashboardCard
@@ -85,9 +85,9 @@ export const PredictiveAlerts = memo(function PredictiveAlerts({
       emptyMessage="لا توجد تنبيهات تنبؤية"
       emptyDescription="جميع المسارات ضمن الحدود الآمنة"
       actions={
-        highProbability > 0 ? (
+        highStrength > 0 ? (
           <Badge className="text-[9px] px-1.5 py-0 bg-red-500/20 text-red-400 border-red-500/30">
-            {highProbability} عالي
+            {highStrength} عالي
           </Badge>
         ) : undefined
       }
@@ -118,6 +118,9 @@ const PredictiveAlertRow = memo(function PredictiveAlertRow({
 }) {
   const typeVisual = PREDICTIVE_TYPE_VISUAL[alert.type];
   const priorityVisual = getPriorityVisual(alert.severity);
+  // §11 — the figure is قوة الإشارة (signal strength: how strongly the
+  // observed indicators agree), never a probability — no percent sign.
+  const strength = alert.signalStrength;
 
   return (
     <div
@@ -130,21 +133,23 @@ const PredictiveAlertRow = memo(function PredictiveAlertRow({
         priorityVisual.bgTint,
         priorityVisual.border
       )}
+      title="قوة الإشارة — مدى توافق المؤشرات المرصودة، وليست احتمال حدوث"
     >
-      {/* ── Row 1: Type + Probability + Severity ── */}
+      {/* ── Row 1: Type + Signal strength + Severity ── */}
       <div className="flex items-center gap-2 mb-1.5">
-        <SignalIndicator probability={alert.probability} />
+        <SignalIndicator signalStrength={strength} />
         <span className={cn('text-[10px] font-medium', typeVisual.colorClass)}>
           {typeVisual.label}
         </span>
         <div className="mr-auto flex items-center gap-1">
+          <span className="text-[9px] text-slate-500">قوة الإشارة</span>
           <span className={cn(
-            'text-sm font-bold',
-            alert.probability >= 75 ? 'text-red-400' :
-            alert.probability >= 50 ? 'text-amber-400' :
+            'text-sm font-bold tabular-nums',
+            strength >= 75 ? 'text-red-400' :
+            strength >= 50 ? 'text-amber-400' :
             'text-slate-400'
           )}>
-            {alert.probability}%
+            {strength}
           </span>
         </div>
         <PriorityBadge level={alert.severity} />

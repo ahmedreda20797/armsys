@@ -28,6 +28,18 @@ import type {
   TrendDirection,
 } from '@/lib/aocc/types';
 import type { RawDataBundle } from '@/lib/aocc/types';
+// ── risk-v2 (docs/RISK-METHODOLOGY.md §11) — the consumer authority: the
+//    rules below read the legacy level verbatim under risk-v1 and the
+//    canonical classification of an ASSESSED result only under risk-v2.
+import type { RiskConsumerAuthority } from '@/lib/risk-assessment/consumer';
+import {
+  aoccEffectiveRiskLevel,
+  aoccRiskAuthority,
+  aoccRiskCompositeInput,
+  aoccRiskRowFromCorrelation,
+  aoccRiskSortKey,
+  aoccRiskStatement,
+} from '@/lib/aocc/risk-authority';
 import type {
   Decision,
   DecisionType,
@@ -361,6 +373,8 @@ export interface DecisionEngineInput {
   correlations: EmployeeCorrelation[];
   departments: DepartmentHealth[];
   data: RawDataBundle;
+  /** Which engine the risk rules read (defaults to the shipped authority, §11). */
+  riskAuthority?: RiskConsumerAuthority;
 }
 
 /**
@@ -375,6 +389,15 @@ export interface DecisionEngineInput {
 export function generateDecisions(input: DecisionEngineInput): Decision[] {
   const { actions, correlations, departments, data } = input;
   const decisions: Decision[] = [];
+  // risk-v2 (§11) — per-employee risk readers behind the authority switch.
+  const authority = aoccRiskAuthority(input.riskAuthority);
+  const canonicalOf = (emp: EmployeeCorrelation) => aoccRiskRowFromCorrelation(emp);
+  const levelOf = (emp: EmployeeCorrelation) => aoccEffectiveRiskLevel(emp.riskLevel, canonicalOf(emp), authority);
+  const riskInputOf = (emp: EmployeeCorrelation) => aoccRiskCompositeInput(emp.riskScore, canonicalOf(emp), authority);
+  const riskStatementOf = (emp: EmployeeCorrelation) =>
+    authority === 'risk-v1' || !canonicalOf(emp)
+      ? `درجة المخاطر ${emp.riskScore}`
+      : aoccRiskStatement(emp.riskScore, canonicalOf(emp), authority);
   const seenIds = new Set<string>();
 
   const push = (d: Decision) => {
@@ -390,7 +413,8 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
     const openIssuesInDept = deptHealth?.openActions ?? emp.openActions;
 
     // (a) Immediate Intervention — critical risk + multiple open actions
-    if ((emp.riskLevel === 'critical' && emp.openActions >= 2) || emp.openActions >= 4) {
+    const level = levelOf(emp);
+    if ((level === 'critical' && emp.openActions >= 2) || emp.openActions >= 4) {
       push(buildDecision({
         type: 'immediate_intervention',
         title: `تدخل فوري مطلوب — ${emp.employeeName}`,
@@ -399,16 +423,16 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
         department: emp.department,
         affectedModules: emp.affectedModules,
         sourceActionIds: collectSourceIds(actions, emp.employeeId),
-        evidence: buildEmployeeEvidence(emp),
+        evidence: buildEmployeeEvidence(emp, authority),
         consequence: 'تدهور محتمل في الأداء وزيادة المخاطر دون تدخل فوري',
-        businessImpact: emp.riskLevel === 'critical' ? 'severe' : 'high',
+        businessImpact: level === 'critical' ? 'severe' : 'high',
         urgency: 'critical',
         dueDate: null,
         primaryTargetPage: 'employee360',
         primaryTargetRecordId: emp.employeeId,
         createdAt: new Date().toISOString(),
-        priorityRawScore: emp.riskScore,
-        riskScore: emp.riskScore,
+        priorityRawScore: riskInputOf(emp),
+        riskScore: riskInputOf(emp),
         employeeOpenActions: emp.openActions,
         employeeOperationalStatus: emp.operationalStatus,
         departmentHealthScore: deptHealth?.healthScore ?? null,
@@ -420,7 +444,7 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
     }
 
     // (b) Risk Escalation — risk score crossed high threshold
-    if (emp.riskLevel === 'high' && emp.trend === 'declining') {
+    if (level === 'high' && emp.trend === 'declining') {
       push(buildDecision({
         type: 'risk_escalation',
         title: `تصعيد مخاطر — ${emp.employeeName}`,
@@ -429,7 +453,7 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
         department: emp.department,
         affectedModules: emp.affectedModules,
         sourceActionIds: collectSourceIds(actions, emp.employeeId),
-        evidence: buildEmployeeEvidence(emp),
+        evidence: buildEmployeeEvidence(emp, authority),
         consequence: 'استمرار تدهور درجة المخاطر قد يؤدي لمخاطر حرجة',
         businessImpact: 'high',
         urgency: 'high',
@@ -437,8 +461,8 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
         primaryTargetPage: 'riskCenter',
         primaryTargetRecordId: emp.employeeId,
         createdAt: new Date().toISOString(),
-        priorityRawScore: emp.riskScore,
-        riskScore: emp.riskScore,
+        priorityRawScore: riskInputOf(emp),
+        riskScore: riskInputOf(emp),
         employeeOpenActions: emp.openActions,
         employeeOperationalStatus: emp.operationalStatus,
         departmentHealthScore: deptHealth?.healthScore ?? null,
@@ -458,7 +482,7 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
         department: emp.department,
         affectedModules: emp.affectedModules,
         sourceActionIds: collectSourceIds(actions, emp.employeeId),
-        evidence: buildEmployeeEvidence(emp),
+        evidence: buildEmployeeEvidence(emp, authority),
         consequence: 'تراكم القضايا عبر الوحدات قد يؤثر على الفريق',
         businessImpact: 'high',
         urgency: 'high',
@@ -466,8 +490,8 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
         primaryTargetPage: 'employee360',
         primaryTargetRecordId: emp.employeeId,
         createdAt: new Date().toISOString(),
-        priorityRawScore: emp.riskScore,
-        riskScore: emp.riskScore,
+        priorityRawScore: riskInputOf(emp),
+        riskScore: riskInputOf(emp),
         employeeOpenActions: emp.openActions,
         employeeOperationalStatus: emp.operationalStatus,
         departmentHealthScore: deptHealth?.healthScore ?? null,
@@ -489,7 +513,7 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
         sourceActionIds: collectSourceIds(actions, emp.employeeId),
         evidence: [
           { module: 'attendance', statement: `${emp.attendanceIssues} مشاكل حضور متكررة`, metric: String(emp.attendanceIssues) },
-          { module: 'riskCenter', statement: `درجة المخاطر ${emp.riskScore}` },
+          { module: 'riskCenter', statement: riskStatementOf(emp) },
           ...(emp.trend === 'declining' ? [{ module: 'riskCenter' as SourceModule, statement: 'الاتجاه في تدهور' }] : []),
         ],
         consequence: 'استمرار المشاكل قد يؤدي لخصومات وإجراءات تأديبية',
@@ -499,8 +523,8 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
         primaryTargetPage: 'attendance',
         primaryTargetRecordId: emp.employeeId,
         createdAt: new Date().toISOString(),
-        priorityRawScore: emp.riskScore,
-        riskScore: emp.riskScore,
+        priorityRawScore: riskInputOf(emp),
+        riskScore: riskInputOf(emp),
         employeeOpenActions: emp.openActions,
         employeeOperationalStatus: emp.operationalStatus,
         departmentHealthScore: deptHealth?.healthScore ?? null,
@@ -522,7 +546,7 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
         sourceActionIds: collectSourceIds(actions, emp.employeeId),
         evidence: [
           { module: 'complaints', statement: `${emp.criticalComplaints} شكوى حرجة مفتوحة`, metric: String(emp.criticalComplaints) },
-          ...buildEmployeeEvidence(emp).filter((e) => e.module !== 'complaints'),
+          ...buildEmployeeEvidence(emp, authority).filter((e) => e.module !== 'complaints'),
         ],
         consequence: 'تدهور رضا العملاء واحتمال فقدانهم',
         businessImpact: 'high',
@@ -531,8 +555,8 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
         primaryTargetPage: 'complaints',
         primaryTargetRecordId: emp.employeeId,
         createdAt: new Date().toISOString(),
-        priorityRawScore: emp.riskScore,
-        riskScore: emp.riskScore,
+        priorityRawScore: riskInputOf(emp),
+        riskScore: riskInputOf(emp),
         employeeOpenActions: emp.openActions,
         employeeOperationalStatus: emp.operationalStatus,
         departmentHealthScore: deptHealth?.healthScore ?? null,
@@ -554,7 +578,7 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
         sourceActionIds: collectSourceIds(actions, emp.employeeId),
         evidence: [
           { module: 'capa', statement: `${emp.overdueCapaCount} كابا متجاوزة موعد الاستحقاق`, metric: String(emp.overdueCapaCount) },
-          ...buildEmployeeEvidence(emp).filter((e) => e.module !== 'capa'),
+          ...buildEmployeeEvidence(emp, authority).filter((e) => e.module !== 'capa'),
         ],
         consequence: 'مخاطر جودة مستمرة وعدم امتثال للإجراءات',
         businessImpact: 'high',
@@ -563,8 +587,8 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
         primaryTargetPage: 'capa',
         primaryTargetRecordId: emp.employeeId,
         createdAt: new Date().toISOString(),
-        priorityRawScore: emp.riskScore,
-        riskScore: emp.riskScore,
+        priorityRawScore: riskInputOf(emp),
+        riskScore: riskInputOf(emp),
         employeeOpenActions: emp.openActions,
         employeeOperationalStatus: emp.operationalStatus,
         departmentHealthScore: deptHealth?.healthScore ?? null,
@@ -775,9 +799,19 @@ export function generateDecisions(input: DecisionEngineInput): Decision[] {
 //  Evidence builders
 // ═══════════════════════════════════════════════════════════════
 
-function buildEmployeeEvidence(emp: EmployeeCorrelation): DecisionEvidence[] {
+function buildEmployeeEvidence(emp: EmployeeCorrelation, authority: RiskConsumerAuthority): DecisionEvidence[] {
   const ev: DecisionEvidence[] = [];
-  if (emp.riskScore > 0) ev.push({ module: 'riskCenter', statement: `درجة المخاطر ${emp.riskScore}`, metric: String(emp.riskScore) });
+  const canonical = aoccRiskRowFromCorrelation(emp);
+  if (authority === 'risk-v1' || !canonical) {
+    if (emp.riskScore > 0) ev.push({ module: 'riskCenter', statement: `درجة المخاطر ${emp.riskScore}`, metric: String(emp.riskScore) });
+  } else {
+    // risk-v2: the canonical statement (classification + index, or the status).
+    ev.push({
+      module: 'riskCenter',
+      statement: aoccRiskStatement(emp.riskScore, canonical, authority),
+      metric: canonical.status === 'ASSESSED' && canonical.index !== null ? String(canonical.index) : canonical.status,
+    });
+  }
   if (emp.overdueCapaCount > 0) ev.push({ module: 'capa', statement: `${emp.overdueCapaCount} كابا متأخرة`, metric: String(emp.overdueCapaCount) });
   if (emp.criticalComplaints > 0) ev.push({ module: 'complaints', statement: `${emp.criticalComplaints} شكوى حرجة`, metric: String(emp.criticalComplaints) });
   if (emp.overdueFollowUps > 0) ev.push({ module: 'followUps', statement: `${emp.overdueFollowUps} متابعة مستحقة`, metric: String(emp.overdueFollowUps) });
@@ -840,13 +874,18 @@ function urgencyLabel(u: UrgencyLevel): string {
 // ═══════════════════════════════════════════════════════════════
 
 /**
- * Generate predictive alerts from existing historical data.
+ * Generate early-warning alerts from existing historical data.
  * Pure heuristic math — no AI APIs. Each alert cites the trend/data
- * used and an ETA label.
+ * used and an ETA label. The 0-100 figure is a SIGNAL STRENGTH
+ * (how strongly the observed indicators agree) — it is not a
+ * probability of the event and is never shown as one
+ * (docs/RISK-METHODOLOGY.md §11).
  */
 export function predictiveAlerts(input: DecisionEngineInput): PredictiveAlert[] {
   const { actions, correlations, departments, data } = input;
   const alerts: PredictiveAlert[] = [];
+  // risk-v2 (§11) — the one risk term in these heuristics follows the authority.
+  const authority = aoccRiskAuthority(input.riskAuthority);
 
   // (1) Likely SLA Breach — CAPA with little progress and little time
   for (const capa of data.capaItems) {
@@ -854,18 +893,18 @@ export function predictiveAlerts(input: DecisionEngineInput): PredictiveAlert[] 
     const progress = calculateProgress(capa);
     if (sla.state === 'normal' || sla.state === 'closed') continue;
     if (sla.daysRemaining !== null && sla.daysRemaining <= 3 && progress < 50) {
-      const probability = clamp(Math.round(60 + (3 - sla.daysRemaining) * 12 + (50 - progress)), 0, 98);
+      const signalStrength = clamp(Math.round(60 + (3 - sla.daysRemaining) * 12 + (50 - progress)), 0, 98);
       alerts.push({
         id: `pred-sla-${capa.id}`,
         type: 'likely_sla_breach',
         title: `تجاوز SLA محتمل — ${capa.title || 'كابا'}`,
-        probability,
+        signalStrength,
         affectedName: capa.employeeName || capa.department || null,
         affectedEmployeeId: capa.employeeId || null,
         affectedDepartment: capa.department || null,
         reasoning: `${sla.daysRemaining} يوم متبقي، التقدم ${progress}% فقط`,
         etaLabel: sla.daysRemaining <= 1 ? 'خلال يوم' : `خلال ${sla.daysRemaining} أيام`,
-        severity: probability >= 80 ? 'critical' : 'high',
+        severity: signalStrength >= 80 ? 'critical' : 'high',
         suggestedAction: 'تسريع الإجراء التصحيحي',
         targetPage: 'capa',
         sourceRecordId: capa.id,
@@ -881,7 +920,7 @@ export function predictiveAlerts(input: DecisionEngineInput): PredictiveAlert[] 
         id: `pred-capa-${capa.id}`,
         type: 'likely_capa_overdue',
         title: `كابا متأخرة محتملة — ${capa.title || 'كابا'}`,
-        probability: 75,
+        signalStrength: 75,
         affectedName: capa.employeeName || capa.department || null,
         affectedEmployeeId: capa.employeeId || null,
         affectedDepartment: capa.department || null,
@@ -899,18 +938,18 @@ export function predictiveAlerts(input: DecisionEngineInput): PredictiveAlert[] 
   for (const c of data.complaintItems) {
     const ageHours = hoursSince(c.createdAt);
     if (ageHours > 48 && (c.severity === 'high' || c.severity === 'critical')) {
-      const probability = clamp(Math.round(50 + ageHours / 4), 0, 95);
+      const signalStrength = clamp(Math.round(50 + ageHours / 4), 0, 95);
       alerts.push({
         id: `pred-comp-${c.id}`,
         type: 'likely_complaint_escalation',
         title: `تصعيد شكوى محتمل — ${c.customerName || 'عميل'}`,
-        probability,
+        signalStrength,
         affectedName: c.employeeName || c.customerName || null,
         affectedEmployeeId: c.employeeId || null,
         affectedDepartment: null,
         reasoning: `الشكوى مفتوحة منذ ${Math.round(ageHours / 24)} يوم`,
         etaLabel: 'خلال 3 أيام',
-        severity: probability >= 75 ? 'high' : 'medium',
+        severity: signalStrength >= 75 ? 'high' : 'medium',
         suggestedAction: 'متابعة فورية مع العميل',
         targetPage: 'complaints',
         sourceRecordId: c.id,
@@ -921,18 +960,26 @@ export function predictiveAlerts(input: DecisionEngineInput): PredictiveAlert[] 
   // (4) Likely Attendance Issue / Burnout — declining employee with rising issues
   for (const emp of correlations) {
     if (emp.trend === 'declining' && emp.attendanceIssues >= 2) {
-      const probability = clamp(Math.round(50 + emp.attendanceIssues * 8 + emp.riskScore * 0.2), 0, 95);
+      // The risk term follows the authority: the legacy score under
+      // risk-v1 (today's value); REMOVED under risk-v2 — the matrix index
+      // is an ordinal position and is never multiplied into a quantity.
+      const riskTerm = authority === 'risk-v1' ? emp.riskScore * 0.2 : 0;
+      const signalStrength = clamp(Math.round(50 + emp.attendanceIssues * 8 + riskTerm), 0, 95);
       alerts.push({
         id: `pred-burnout-${emp.employeeId}`,
         type: emp.attendanceIssues >= 4 ? 'likely_burnout' : 'likely_attendance_issue',
         title: `${emp.attendanceIssues >= 4 ? 'احتراق وظيفي' : 'مشكلة حضور'} محتملة — ${emp.employeeName}`,
-        probability,
+        signalStrength,
         affectedName: emp.employeeName,
         affectedEmployeeId: emp.employeeId,
         affectedDepartment: emp.department,
-        reasoning: `${emp.attendanceIssues} مشاكل حضور، اتجاه متدهور، درجة مخاطر ${emp.riskScore}`,
+        reasoning: `${emp.attendanceIssues} مشاكل حضور، اتجاه متدهور، ${
+          authority === 'risk-v1' || !aoccRiskRowFromCorrelation(emp)
+            ? `درجة مخاطر ${emp.riskScore}`
+            : aoccRiskStatement(emp.riskScore, aoccRiskRowFromCorrelation(emp), authority)
+        }`,
         etaLabel: 'خلال أسبوع',
-        severity: probability >= 75 ? 'high' : 'medium',
+        severity: signalStrength >= 75 ? 'high' : 'medium',
         suggestedAction: 'جدولة توجيه ومراجعة عبء العمل',
         targetPage: 'employee360',
         sourceRecordId: emp.employeeId,
@@ -943,18 +990,18 @@ export function predictiveAlerts(input: DecisionEngineInput): PredictiveAlert[] 
   // (5) Likely Department Decline — department with declining trend and rising issues
   for (const dept of departments) {
     if (dept.trend === 'declining' && dept.healthScore < 70) {
-      const probability = clamp(Math.round(40 + (70 - dept.healthScore) + dept.criticalCount * 5), 0, 95);
+      const signalStrength = clamp(Math.round(40 + (70 - dept.healthScore) + dept.criticalCount * 5), 0, 95);
       alerts.push({
         id: `pred-dept-${dept.name}`,
         type: 'likely_department_decline',
         title: `تدهور قسم محتمل — ${dept.name}`,
-        probability,
+        signalStrength,
         affectedName: dept.name,
         affectedEmployeeId: null,
         affectedDepartment: dept.name,
         reasoning: `صحة القسم ${dept.healthScore}%، اتجاه متدهور، ${dept.criticalCount} قضايا حرجة`,
         etaLabel: 'خلال أسبوعين',
-        severity: probability >= 70 ? 'high' : 'medium',
+        severity: signalStrength >= 70 ? 'high' : 'medium',
         suggestedAction: 'مراجعة شاملة للعمليات',
         // §AOCC-ROUTING — the alert REPRESENTS the department's health
         // decline → department context dialog (record id = dept name).
@@ -964,7 +1011,7 @@ export function predictiveAlerts(input: DecisionEngineInput): PredictiveAlert[] 
     }
   }
 
-  return alerts.sort((a, b) => b.probability - a.probability);
+  return alerts.sort((a, b) => b.signalStrength - a.signalStrength);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1076,8 +1123,10 @@ export function generateCoachingOpportunities(
 export function generateExecutivePriorities(
   decisions: Decision[],
   correlations: EmployeeCorrelation[],
-  departments: DepartmentHealth[]
+  departments: DepartmentHealth[],
+  riskAuthority?: RiskConsumerAuthority,
 ): ExecutivePriorities {
+  const authority = aoccRiskAuthority(riskAuthority);
   // Top priorities — highest-scoring decisions
   const topPriorities: ExecutivePriorityItem[] = decisions.slice(0, 5).map((d, i) => ({
     id: `exec-pri-${d.id}`,
@@ -1091,17 +1140,27 @@ export function generateExecutivePriorities(
     sourceRecordId: d.primaryTargetRecordId,
   }));
 
-  // Top risks — from correlations
+  // Top risks — from correlations. risk-v1: the legacy score. risk-v2:
+  // ASSESSED employees only, ordered by classification rank then index
+  // (a non-assessed employee is not a "top risk").
+  const sortKeyOf = (e: EmployeeCorrelation) => aoccRiskSortKey(e.riskScore, aoccRiskRowFromCorrelation(e), authority);
   const topRisks: ExecutivePriorityItem[] = [...correlations]
-    .sort((a, b) => b.riskScore - a.riskScore)
+    .filter((e) => authority === 'risk-v1' || aoccRiskRowFromCorrelation(e)?.status === 'ASSESSED')
+    .sort((a, b) => {
+      const [rankA, indexA] = sortKeyOf(a);
+      const [rankB, indexB] = sortKeyOf(b);
+      return rankB - rankA || indexB - indexA;
+    })
     .slice(0, 3)
     .map((e, i) => ({
       id: `exec-risk-${e.employeeId}`,
       rank: i + 1,
-      title: `${e.employeeName} — درجة مخاطر ${e.riskScore}`,
+      title: authority === 'risk-v1' || !aoccRiskRowFromCorrelation(e)
+        ? `${e.employeeName} — درجة مخاطر ${e.riskScore}`
+        : `${e.employeeName} — ${aoccRiskStatement(e.riskScore, aoccRiskRowFromCorrelation(e), authority)}`,
       decisionId: null,
       priority: e.riskLevel as PriorityLevel,
-      score: e.riskScore,
+      score: aoccRiskCompositeInput(e.riskScore, aoccRiskRowFromCorrelation(e), authority),
       affectedName: e.employeeName,
       targetPage: 'riskCenter',
       sourceRecordId: e.employeeId,
@@ -1109,7 +1168,13 @@ export function generateExecutivePriorities(
 
   // Top employees needing attention — by open actions
   const topEmployeesNeedingAttention: ExecutivePriorityItem[] = [...correlations]
-    .sort((a, b) => b.openActions - a.openActions || b.riskScore - a.riskScore)
+    .sort((a, b) => {
+      const byActions = b.openActions - a.openActions;
+      if (byActions !== 0) return byActions;
+      const [rankA, indexA] = sortKeyOf(a);
+      const [rankB, indexB] = sortKeyOf(b);
+      return rankB - rankA || indexB - indexA;
+    })
     .slice(0, 3)
     .map((e, i) => ({
       id: `exec-emp-${e.employeeId}`,

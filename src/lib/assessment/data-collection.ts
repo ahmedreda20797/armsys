@@ -448,15 +448,28 @@ export async function collectAssessmentDataPack(args: {
       items.push({ key: 'performance', label: 'سجل الأداء (حضور/جودة/HR)', sourcePath: 'employee-performance', status: 'missing', summary: 'تعذر جمع سجل الأداء' });
     }
 
-    // Risk — canonical factor outputs.
-    const riskLevels = await safe(
-      () => import('./service').then((m) => m.canonicalRiskLevelsForScope([refId])),
-      [] as Array<'low' | 'medium' | 'high' | 'critical'>,
+    // Risk — the current level through the consumer authority (§11):
+    // risk-v1 = the legacy level; risk-v2 = the canonical classification
+    // of an ASSESSED result only (a non-assessed result names its status
+    // and is never read as "low").
+    const riskLevel = await safe(
+      () => import('./service').then((m) => m.currentRiskLevelForEmployee(refId)),
+      null as Awaited<ReturnType<typeof import('./service').currentRiskLevelForEmployee>> | null,
     );
+    const riskStatus = riskLevel?.status ?? null;
+    const riskUnverified = riskStatus === 'PENDING_VERIFICATION' || riskStatus === 'NO_IDENTIFIED_RISK';
     items.push({
       key: 'risk', label: 'مؤشرات المخاطر (المركز الخطري)', sourcePath: 'risk-intelligence',
-      status: riskLevels.length > 0 ? 'available' : 'missing',
-      summary: riskLevels.length > 0 ? `مستوى الخطورة الحالي: ${arRiskLevel(riskLevels[0])}` : 'لا يوجد ملف خطورة محسوب',
+      status: riskLevel?.level ? 'available' : riskUnverified ? 'available' : 'missing',
+      summary: riskLevel?.level
+        ? `مستوى الخطورة الحالي: ${arRiskLevel(riskLevel.level)}`
+        : riskStatus === 'PENDING_VERIFICATION'
+          ? 'تقييم الخطر: بانتظار التحقق — لا تصنيف بعد'
+          : riskStatus === 'NO_IDENTIFIED_RISK'
+            ? 'تقييم الخطر: لا خطر مُحدد داخل الإطار'
+            : riskStatus === 'INSUFFICIENT_DATA'
+              ? 'تقييم الخطر: بيانات غير كافية — لا يُقرّ بصفر'
+              : 'لا يوجد ملف خطورة محسوب',
       link: { page: 'riskCenter' },
     });
   }

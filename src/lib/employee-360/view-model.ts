@@ -46,6 +46,7 @@ import type {
 } from '@/lib/hr-decision/types';
 import { HR_FACTOR_SECTION_BY_CATEGORY } from '@/lib/permissions/employee360-access';
 import type { Employee360SectionGate } from '@/lib/permissions/employee360-access';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
 import { presentSystemOrVerbatim } from '@/lib/i18n/presentation';
 import { deductionTypeLabel } from '@/lib/quality-deductions/domain';
 import { getRequestTypeLabel } from '@/lib/date-utils';
@@ -194,10 +195,19 @@ export interface Employee360ViewModel {
   requests: Employee360RequestsBlock | null;
   /** Decision support — factor/scorecard lines filtered by domain gates. */
   decisionSupport: Employee360DecisionBlock | null;
+  /** Legacy risk engine result (risk-v1 — score + level). Meaning unchanged. */
   risk: {
     score: number;
     level: string;
   } | null;
+  /**
+   * The canonical risk-v2 assessment (docs/RISK-METHODOLOGY.md §11):
+   * status / classification / index / confidence for the frame ending
+   * at the selected month. null = unavailable or the risk section is
+   * not visible. Carried BESIDE the legacy `risk` until risk-v2 is
+   * validated; the index is a matrix position, never a probability.
+   */
+  riskAssessment: RiskAssessmentSummary | null;
   attention: Employee360AttentionItem[];
   timeline: Employee360TimelineEvent[];
   /** Last-90-day write activity per domain (no invented metrics). */
@@ -225,6 +235,10 @@ export interface Employee360DecisionBlock {
   action: { actionKind: string; actionAr: string; rationaleAr: string; disclaimerAr: string };
   riskScore: number;
   riskLevel: string;
+  /** Which engine the status rules' risk branches read (§11). */
+  riskBasis: string;
+  /** The canonical risk-v2 assessment (null = unavailable — never "no risk"). */
+  riskAssessment: RiskAssessmentSummary | null;
   momDeltaPoints: number | null;
   trendDirection: string | null;
   consecutiveKpiBelowTarget: number;
@@ -745,6 +759,8 @@ export function assembleEmployee360Profile(input: AssembleEmployee360Input): Emp
           },
           riskScore: decision.executive.riskScore,
           riskLevel: decision.executive.riskLevel,
+          riskBasis: decision.executive.riskBasis,
+          riskAssessment: decision.executive.riskAssessment ?? null,
           momDeltaPoints: decision.trend?.momDeltaPoints ?? null,
           trendDirection: decision.trend?.direction ?? null,
           consecutiveKpiBelowTarget: decision.trend?.consecutiveBelowTarget ?? 0,
@@ -753,10 +769,14 @@ export function assembleEmployee360Profile(input: AssembleEmployee360Input): Emp
         }
       : null;
 
-  // Canonical risk engine result (same numbers the decision report used).
-  const risk = gate.risk && decision
+  // Legacy risk engine result (same numbers the decision report used),
+  // with the canonical risk-v2 assessment beside it (§11). Both obey
+  // the risk section gate; the summary carries no evidence detail.
+  const riskVisible = gate.risk && !!decision;
+  const risk = riskVisible
     ? { score: decision.executive.riskScore, level: decision.executive.riskLevel }
     : null;
+  const riskAssessment = riskVisible ? decision.executive.riskAssessment ?? null : null;
 
   const attention = gate.risk
     ? buildAttention({
@@ -804,6 +824,7 @@ export function assembleEmployee360Profile(input: AssembleEmployee360Input): Emp
     requests: gate.requests ? input.requestsOfMonth : null,
     decisionSupport,
     risk,
+    riskAssessment,
     attention,
     timeline: buildTimeline({
       gate,

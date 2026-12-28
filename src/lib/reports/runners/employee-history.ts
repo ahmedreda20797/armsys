@@ -16,6 +16,7 @@
 
 import { buildEmployeeHistory } from '@/lib/employee-history';
 import type { HistoryGranularity } from '@/lib/employee-history';
+import { CLASSIFICATION_AR, STATUS_AR } from '@/lib/risk-assessment/labels';
 import type { ResolvedReportRequest } from '../scope';
 import type { ReportDataModeInfo, ReportRunnerResult } from '../types';
 
@@ -28,6 +29,12 @@ export interface EmployeeHistoryReportRow {
   kpiBasis: string;
   riskScore: number | null;
   riskLevel: string;
+  /** risk-v2 (docs/RISK-METHODOLOGY.md §11) — the canonical frame assessment
+   *  of the bucket's last month, carried BESIDE the legacy aggregates. The
+   *  index is مؤشر الخطر (a matrix position) and is never averaged. */
+  riskIndex: number | null;
+  riskClassification: string;
+  riskStatus: string;
   followUpsCount: number;
   observationsCount: number;
   deductionsCount: number;
@@ -88,6 +95,11 @@ export async function runEmployeePerformanceHistoryReport(
     kpiBasis: b.kpi.months.some((m) => m.snapshotStatus === 'open') ? 'MTD/LIVE' : 'FINALIZED',
     riskScore: b.risk.averageScore,
     riskLevel: b.risk.finalLevel ?? '',
+    riskIndex: b.risk.frameAssessment?.index ?? null,
+    riskClassification: b.risk.frameAssessment?.classification
+      ? CLASSIFICATION_AR[b.risk.frameAssessment.classification]
+      : '',
+    riskStatus: b.risk.frameAssessment ? STATUS_AR[b.risk.frameAssessment.status] : '',
     followUpsCount: b.monitoring.total,
     observationsCount: b.observations.total,
     deductionsCount: b.qualityDeductions.total,

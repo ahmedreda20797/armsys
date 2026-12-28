@@ -20,7 +20,7 @@
 //  STATUS ENGINE (matched rule is deterministic + test-pinned):
 //    1. No negative factor at all → IMPROVING if a positive KPI
 //       direction exists, else STABLE.
-//    2. MANAGEMENT_REVIEW  — canonical risk level 'critical'.
+//    2. MANAGEMENT_REVIEW  — risk level 'critical'.
 //    3. PERFORMANCE_IMPROVEMENT_REVIEW — ≥2 distinct weak
 //       dimensions (repeated weakness), OR ≥3 consecutive
 //       below-target KPI months, OR ≥3 consecutive declining KPI
@@ -32,6 +32,15 @@
 //  A single MEDIUM signal in one dimension (one weak month, one
 //  moderate concern) therefore can never produce a severe status —
 //  escalation requires REPEATED or MULTI-DIMENSION evidence.
+//
+//  RISK RULES (2 and the last branch of 3) — docs/RISK-METHODOLOGY.md
+//  §11: the level they read comes from resolveRiskRuleInput, the ONE
+//  place that decides which engine a consumer's rules read. While
+//  risk-v2 is validated that is the legacy level — behaviour is
+//  unchanged. Under the risk-v2 authority the rules read the canonical
+//  classification, and only for an ASSESSED result: a non-assessed
+//  status (no identified risk / pending / insufficient data) has no
+//  classification and never escalates.
 // ══════════════════════════════════════════════════════════════
 
 import type {
@@ -43,6 +52,9 @@ import type {
 import { HR_ACTION_DISCLAIMER_AR } from './types';
 import { RISK_LEVEL_BANDS } from '@/lib/metrics/riskMetrics';
 import type { RiskLevel } from '@/lib/metrics/riskMetrics';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
+import { resolveRiskRuleInput } from '@/lib/risk-assessment/consumer';
+import type { RiskConsumerAuthority } from '@/lib/risk-assessment/consumer';
 import type { EmployeePerformanceDataset } from '@/lib/performance-intelligence';
 import type { EmployeeHrMonthSummary } from '@/lib/employee-performance';
 import type { FollowUpWindowStats, KpiTrendCounters, CapaRiskStats } from './signals';
@@ -488,9 +500,35 @@ const JUDGED_CATEGORIES: ReadonlySet<string> = new Set([
 export interface EvaluateHrStatusInput {
   factors: HrDecisionFactor[];
   kpi: KpiTrendCounters;
-  /** Canonical risk engine output (computeRisk — existing weights/bands). */
+  /** Legacy risk engine output (risk-v1 — computeRisk, existing weights/bands). Meaning unchanged. */
   riskScore: number;
   riskLevel: RiskLevel;
+  /**
+   * The canonical risk-v2 assessment when it could be computed.
+   * Omitted / null = unavailable (never "no risk"): the rules then
+   * read the legacy level under either authority.
+   */
+  riskAssessment?: RiskAssessmentSummary | null;
+  /**
+   * Which engine the risk rules read. Defaults to the shipped
+   * RISK_CONSUMER_AUTHORITY (docs/RISK-METHODOLOGY.md §11); tests pass
+   * it explicitly to pin both branches. Production callers never do.
+   */
+  riskAuthority?: RiskConsumerAuthority;
+}
+
+/** Rule text for the critical-risk rule, by the engine that was read. */
+function criticalRiskRuleAr(basis: 'risk-v1' | 'risk-v2'): string {
+  return basis === 'risk-v2'
+    ? 'تصنيف الخطر «حرج» وفق التقييم المنهجي للمخاطر (risk-v2) — مراجعة إدارة وموارد بشرية'
+    : 'مستوى المخاطر القانوني «حرج» (النطاق المُعتمد ≥ 51 نقطة) — مراجعة إدارة وموارد بشرية';
+}
+
+/** Rule text for the high-risk rule, by the engine that was read. */
+function highRiskRuleAr(basis: 'risk-v1' | 'risk-v2'): string {
+  return basis === 'risk-v2'
+    ? 'تصنيف الخطر «مرتفع» وفق التقييم المنهجي للمخاطر (risk-v2)'
+    : 'مستوى المخاطر القانوني «مرتفع» (النطاق المُعتمد ≥ 26 نقطة)';
 }
 
 /**
@@ -500,6 +538,14 @@ export interface EvaluateHrStatusInput {
  */
 export function evaluateHrStatus(input: EvaluateHrStatusInput): HrStatusEvaluation {
   const { factors, kpi, riskScore, riskLevel } = input;
+  // The level the two risk rules read — and which engine it came from.
+  // null = nothing assessed: the risk rules simply do not fire.
+  const riskRule = resolveRiskRuleInput({
+    v1Level: riskLevel,
+    v2: input.riskAssessment ?? null,
+    authority: input.riskAuthority,
+  });
+  const ruleRiskLevel = riskRule.level;
   // A LOW negative is RECORDED as a concern but never escalates —
   // only MEDIUM/HIGH (judged) signals weaken a status. TREND is the
   // KPI dimension's DIRECTION, not a separate dimension: it never
@@ -520,6 +566,8 @@ export function evaluateHrStatus(input: EvaluateHrStatusInput): HrStatusEvaluati
     factors,
     riskScore,
     riskLevel,
+    riskBasis: riskRule.basis,
+    riskAssessment: riskRule.assessment,
     consecutiveKpiBelowTarget: kpi.consecutiveBelowTarget,
     consecutiveKpiDecliningSteps: kpi.consecutiveDecliningSteps,
     weakDimensionCount,
@@ -540,13 +588,13 @@ export function evaluateHrStatus(input: EvaluateHrStatusInput): HrStatusEvaluati
     };
   }
 
-  // 2 — canonical risk 'critical' (existing bands: ≥51).
-  if (riskLevel === 'critical') {
+  // 2 — risk 'critical' (the engine named by riskBasis — see the header).
+  if (ruleRiskLevel === 'critical') {
     return {
       ...base,
       status: 'MANAGEMENT_REVIEW',
       matchedRuleId: HR_RULE_IDS.STATUS_CRITICAL_RISK,
-      matchedRuleAr: 'مستوى المخاطر القانوني «حرج» (النطاق المُعتمد ≥ 51 نقطة) — مراجعة إدارة وموارد بشرية',
+      matchedRuleAr: criticalRiskRuleAr(riskRule.basis),
       isolatedWeaknessOnly,
     };
   }
@@ -583,12 +631,12 @@ export function evaluateHrStatus(input: EvaluateHrStatusInput): HrStatusEvaluati
       isolatedWeaknessOnly,
     };
   }
-  if (riskLevel === 'high') {
+  if (ruleRiskLevel === 'high') {
     return {
       ...base,
       status: 'PERFORMANCE_IMPROVEMENT_REVIEW',
       matchedRuleId: HR_RULE_IDS.STATUS_HIGH_RISK,
-      matchedRuleAr: 'مستوى المخاطر القانوني «مرتفع» (النطاق المُعتمد ≥ 26 نقطة)',
+      matchedRuleAr: highRiskRuleAr(riskRule.basis),
       isolatedWeaknessOnly,
     };
   }

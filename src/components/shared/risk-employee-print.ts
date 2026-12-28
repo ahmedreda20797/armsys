@@ -44,6 +44,29 @@ export interface RiskTracePrintSource {
     capaCases?: Array<{ id: string; title: string; status: string | null; priority: string | null; correctiveDueDate: string | null; correctiveActionOwner: string | null }>;
   };
   monitoringCoverage?: { followUpsRecorded: number; monitoredEmployees: number } | null;
+  /** risk-v2 — the canonical assessment + its evidence trace (contract shapes). */
+  riskAssessment?: {
+    available: boolean;
+    frame?: { from: string; to: string; months: string[] } | null;
+    assessmentMode?: string | null;
+    assessment?: {
+      status: string;
+      classification: string | null;
+      index: number | null;
+      confidence: { level: string };
+      pendingVerification: { count: number };
+    } | null;
+    evidence?: {
+      included: Array<{
+        isoDay: string | null;
+        category: string;
+        weight: number;
+        members: Array<{ source: string; recordId: string; state: string; stateReason: string | null }>;
+      }>;
+      pending: Array<{ source: string; recordId: string; reason: string }>;
+      excludedByReason: Record<string, number>;
+    } | null;
+  } | null;
 }
 
 /** /api/risk-center/trend per-employee series (the parts rendered). */
@@ -81,6 +104,26 @@ const LEVEL_AR: Record<string, string> = {
   critical: 'حرج',
 };
 
+/** risk-v2 enum captions (Arabic-first print, same vocabulary as the engine). */
+const V2_STATUS_AR: Record<string, string> = {
+  ASSESSED: 'تم التقييم',
+  NO_IDENTIFIED_RISK: 'لا توجد مخاطر محددة',
+  PENDING_VERIFICATION: 'بانتظار التحقق',
+  INSUFFICIENT_DATA: 'بيانات غير كافية',
+};
+const V2_CONFIDENCE_AR: Record<string, string> = {
+  HIGH: 'مرتفعة', MEDIUM: 'متوسطة', LOW: 'منخفضة',
+};
+const V2_SOURCE_AR: Record<string, string> = {
+  followUp: 'متابعة يومية', observation: 'ملاحظة جودة', qualityDeduction: 'خصم جودة',
+  hrDeduction: 'خصم موارد بشرية', attendance: 'نتيجة حضور', complaint: 'شكوى عميل', capa: 'كابا',
+};
+const V2_REASON_AR: Record<string, string> = {
+  UNCORROBORATED: 'متابعة غير مدعومة بسجل موثق', AWAITING_APPROVAL: 'بانتظار الاعتماد',
+  ATTRIBUTION_UNDETERMINED: 'المسؤولية غير محددة', RCA_PENDING: 'تحليل السبب الجذري غير مكتمل',
+  AWAITING_FINALIZATION: 'بانتظار الإقرار النهائي', NO_ASSOCIATED_EMPLOYEE: 'سبب بشري دون موظف مرتبط',
+};
+
 const FACTOR_ORDER = [
   'criticalFollowUp', 'highPriorityFollowUp', 'openFollowUp', 'repeatedIssue',
   'delay', 'absence', 'quality', 'hr', 'complaint',
@@ -114,6 +157,74 @@ export function riskEmployeeToPrintModel(input: {
   const { employee, trace, trend, locale } = input;
   const en = locale === 'en';
   const sections: PrintSection[] = [];
+  const v2 = trace?.riskAssessment;
+
+  // ── 1) risk-v2 — the canonical methodology assessment ──
+  // The classification is shown even when the legacy score below is
+  // the displayed authority: during validation both engines print,
+  // each labelled with its methodology version.
+  if (v2?.available && v2.assessment) {
+    const a = v2.assessment;
+    sections.push({
+      heading: en ? 'Methodological Risk Assessment (risk-v2)' : 'التقييم المنهجي للمخاطر (risk-v2)',
+      paragraphs: [
+        v2.frame
+          ? en
+            ? `Frame: ${v2.frame.from} → ${v2.frame.to} (${v2.assessmentMode === 'CURRENT' ? 'current' : 'retrospective reconstruction'})`
+            : `الإطار: ${v2.frame.from} → ${v2.frame.to} (${v2.assessmentMode === 'CURRENT' ? 'تقييم حالي' : 'إعادة بناء تاريخية'})`
+          : '',
+        en
+          ? 'The index is a risk-matrix position (severity × likelihood), 0–100 — not a probability.'
+          : 'المؤشر موضع على مصفوفة الخطر (الخطورة × الاحتمال) على مقياس 0–100 — ليس احتمال وقوع.',
+      ].filter(Boolean),
+      stats: [
+        { label: en ? 'Status' : 'حالة التقييم', value: V2_STATUS_AR[a.status] ?? a.status },
+        { label: en ? 'Classification' : 'تصنيف الخطر', value: a.classification ? LEVEL_AR[a.classification] ?? a.classification : '—' },
+        { label: en ? 'Risk index' : 'مؤشر الخطر', value: a.index ?? '—' },
+        { label: en ? 'Confidence' : 'الثقة', value: V2_CONFIDENCE_AR[a.confidence.level] ?? a.confidence.level },
+        { label: en ? 'Unresolved records' : 'سجلات غير محسومة', value: a.pendingVerification.count },
+      ],
+    });
+
+    // The incidents the frame counts, with their member records.
+    const included = v2.evidence?.included ?? [];
+    if (included.length > 0) {
+      sections.push({
+        heading: en ? 'Counted Incidents and Their Records (risk-v2)' : 'الحوادث المحتسبة وسجلاتها (risk-v2)',
+        table: {
+          columns: en ? ['Day', 'Category', 'Attribution', 'Records'] : ['اليوم', 'الفئة', 'الإسناد', 'السجلات'],
+          rows: included.map((incident) => [
+            incident.isoDay ?? '—',
+            incident.category,
+            incident.weight >= 1
+              ? (en ? 'Employee' : 'الموظف')
+              : incident.weight > 0 ? (en ? 'Shared' : 'مشتركة') : (en ? 'Elsewhere' : 'لغير الموظف'),
+            incident.members.map((m) => `${V2_SOURCE_AR[m.source] ?? m.source}:${m.recordId}`).join(' · ') || '—',
+          ]),
+          ltrColumns: [3],
+        },
+      });
+    }
+
+    const pending = v2.evidence?.pending ?? [];
+    if (pending.length > 0) {
+      sections.push({
+        heading: en ? 'Unresolved Records — Pending Verification (risk-v2)' : 'سجلات غير محسومة — بانتظار التحقق (risk-v2)',
+        paragraphs: pending.map(
+          (p) => `• [${V2_SOURCE_AR[p.source] ?? p.source}] ${p.recordId} — ${V2_REASON_AR[p.reason] ?? p.reason}`,
+        ),
+      });
+    }
+
+    const excludedByReason = v2.evidence?.excludedByReason ?? {};
+    const excludedEntries = Object.entries(excludedByReason);
+    if (excludedEntries.length > 0) {
+      sections.push({
+        heading: en ? 'Excluded Records (not evidence of risk)' : 'سجلات مستبعدة (لا تُعد دليل خطر)',
+        paragraphs: excludedEntries.map(([reason, count]) => `• ${reason}: ${count}`),
+      });
+    }
+  }
 
   // ── 2) Current canonical risk ──
   sections.push({
@@ -210,9 +321,16 @@ export function riskEmployeeToPrintModel(input: {
   }
 
   // ── Traceability / limitation footer paragraph ──
-  const limitation = en
-    ? 'Values are canonical engine output verbatim; source record ids are listed for every factor. Missing data is disclosed, never zero-filled.'
-    : 'القيم ناتج المحرك المعتمد حرفياً؛ معرفات السجلات المصدرية مذكورة لكل عامل. البيانات الناقصة تُفصح عنها ولا تُعوَّض بصفر.';
+  const limitation = [
+    en
+      ? 'Values are canonical engine output verbatim; source record ids are listed for every factor. Missing data is disclosed, never zero-filled.'
+      : 'القيم ناتج المحرك المعتمد حرفياً؛ معرفات السجلات المصدرية مذكورة لكل عامل. البيانات الناقصة تُفصح عنها ولا تُعوَّض بصفر.',
+    v2?.available
+      ? (en
+        ? 'The risk-v2 methodological assessment is printed beside the legacy engine score during the validation period; each is labelled with its methodology version.'
+        : 'التقييم المنهجي (risk-v2) يُطبع بجانب درجة المحرك القديم خلال فترة التحقق؛ لكل محرك نسخة منهجيته الموضحة.')
+      : '',
+  ].filter(Boolean).join(' ');
 
   return {
     title: en ? 'Employee Operational Risk Report' : 'تقرير المخاطر التشغيلية للموظف',

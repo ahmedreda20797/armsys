@@ -49,6 +49,8 @@ import { loadHrDeductionLookup } from '@/lib/hr-deductions/lookup';
 import type { HrDeductionLookup } from '@/lib/hr-deductions/lookup';
 import type { FollowUp, TravelDeal } from '@/types';
 import { computePeriodRisk, riskSignalsOf } from './risk-block';
+import { loadConsumerRiskAssessments } from '@/lib/risk-assessment/data/consumer';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
 import { buildHubTimeline } from './timeline';
 import { buildTeamBenchmark } from './team-benchmark';
 import { buildHubAnalysis } from './analysis';
@@ -170,6 +172,18 @@ export async function getEmployeePerformanceHubDataset(
         now,
       })
     : null;
+  // risk-v2 — the canonical assessment for the frame ending at the
+  // reported month (§11). Loaded only with the risk section enabled;
+  // it never throws and never fails the dataset.
+  const riskAssessmentSummary = input.riskEnabled
+    ? (await loadConsumerRiskAssessments({
+        endMonth: monthKey,
+        now,
+        employeeIds: [input.employeeId],
+        scope: { employeeRecordIds: new Set([input.employeeId]) },
+        logTag: 'performance-hub',
+      })).byEmployeeId.get(input.employeeId) ?? null
+    : null;
 
   const riskBlock: HubRiskBlock | null = riskCurrent
     ? {
@@ -179,6 +193,10 @@ export async function getEmployeePerformanceHubDataset(
         signals: riskSignalsOf(riskCurrent.breakdown),
         previousScore: riskPrevious?.score ?? null,
         previousLevel: riskPrevious?.level ?? null,
+        // risk-v2 — the canonical assessment for the frame ending at
+        // the reported month, beside the legacy result (§11). null =
+        // could not be computed — never "no risk".
+        riskAssessment: riskAssessmentSummary,
         source: 'risk_engine',
       }
     : null;
@@ -255,6 +273,7 @@ export async function getEmployeePerformanceHubDataset(
     current,
     previous,
     risk: { current: riskCurrent, previous: riskPrevious },
+    riskAssessment: riskAssessmentSummary,
     hr: input.hrAuthorized ? { current: hr?.current ?? null, previous: hr?.previous ?? null } : null,
   });
 

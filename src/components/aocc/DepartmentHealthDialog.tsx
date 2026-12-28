@@ -28,6 +28,7 @@ import { usePermissions } from '@/hooks/usePermissions';
 import { cn } from '@/lib/utils';
 import type { DepartmentHealth } from '@/lib/aocc/types';
 import type { RiskCenterResponse } from '@/hooks/use-aocc';
+import { RISK_CONSUMER_AUTHORITY } from '@/lib/risk-assessment/methodology.v2';
 
 interface DepartmentHealthDialogProps {
   department: DepartmentHealth | null;
@@ -71,6 +72,14 @@ const RISK_LEVEL_LABELS: Record<string, { label: string; cls: string }> = {
   medium: { label: 'متوسط', cls: 'text-amber-400 bg-amber-500/10 border-amber-500/25' },
   high: { label: 'عالي', cls: 'text-orange-400 bg-orange-500/10 border-orange-500/25' },
   critical: { label: 'حرج', cls: 'text-red-400 bg-red-500/10 border-red-500/25' },
+};
+
+/** risk-v2 status labels for the department dialog (§11). */
+const V2_STATUS_LABELS: Record<string, string> = {
+  ASSESSED: 'مُقيَّم',
+  NO_IDENTIFIED_RISK: 'لا خطر مُحدد',
+  PENDING_VERIFICATION: 'بانتظار التحقق',
+  INSUFFICIENT_DATA: 'بيانات غير كافية',
 };
 
 /** The two heaviest factors (by points) as a short Arabic reason. */
@@ -162,6 +171,18 @@ export function DepartmentHealthDialog({ department, riskData, onClose }: Depart
     const affected = employees.filter((e) => e.riskLevel === 'high' || e.riskLevel === 'critical');
     const analysis = riskData.departmentAnalysis?.[department.name];
     const total = analysis?.count ?? employees.length;
+    // risk-v2 (docs/RISK-METHODOLOGY.md §11) — the canonical rows of this
+    // department's employees: classification COUNTS (never an average of the
+    // matrix index) and each employee's canonical result.
+    const canonicalRows = (riskData.riskAssessment?.available ? riskData.riskAssessment?.employees : null) ?? [];
+    const canonicalOf = new Map(canonicalRows.map((r) => [r.employeeId, r]));
+    const classificationCounts = { low: 0, medium: 0, high: 0, critical: 0 };
+    for (const row of employees) {
+      const canonical = canonicalOf.get(row.employeeId);
+      if (canonical?.status === 'ASSESSED' && canonical.classification && canonical.classification in classificationCounts) {
+        classificationCounts[canonical.classification as keyof typeof classificationCounts] += 1;
+      }
+    }
     return {
       employees,
       affected,
@@ -170,6 +191,8 @@ export function DepartmentHealthDialog({ department, riskData, onClose }: Depart
       avgScore: analysis?.avgScore ?? (employees.length > 0
         ? Math.round(employees.reduce((s, e) => s + e.riskScore, 0) / employees.length)
         : 0),
+      classificationCounts,
+      canonicalOf,
     };
   }, [department, riskData]);
 
@@ -300,8 +323,26 @@ export function DepartmentHealthDialog({ department, riskData, onClose }: Depart
                 <p className="text-[9px] text-slate-500">نسبة المتأثرين</p>
               </div>
               <div className="rounded-lg bg-slate-900/60 border border-slate-700/40 px-2 py-1.5 text-center">
-                <p className="text-sm font-bold text-slate-200 tabular-nums">{deptRisk.avgScore}</p>
-                <p className="text-[9px] text-slate-500">متوسط درجة الخطر</p>
+                {RISK_CONSUMER_AUTHORITY === 'risk-v2' ? (
+                  /* §11 — classification counts; an average of the index is never shown. */
+                  <>
+                    <p className="text-xs font-bold text-slate-200 tabular-nums" dir="ltr">
+                      <span className="text-red-400">{deptRisk.classificationCounts.critical}</span>
+                      {' · '}
+                      <span className="text-orange-400">{deptRisk.classificationCounts.high}</span>
+                      {' · '}
+                      <span className="text-amber-400">{deptRisk.classificationCounts.medium}</span>
+                      {' · '}
+                      <span className="text-emerald-400">{deptRisk.classificationCounts.low}</span>
+                    </p>
+                    <p className="text-[9px] text-slate-500">تصنيفات الخطر: حرج · مرتفع · متوسط · منخفض</p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-sm font-bold text-slate-200 tabular-nums">{deptRisk.avgScore}</p>
+                    <p className="text-[9px] text-slate-500">متوسط درجة الخطر</p>
+                  </>
+                )}
               </div>
             </div>
 
@@ -313,7 +354,18 @@ export function DepartmentHealthDialog({ department, riskData, onClose }: Depart
             ) : (
               <div className="space-y-1.5">
                 {deptRisk.affected.map((emp) => {
-                  const level = RISK_LEVEL_LABELS[emp.riskLevel] ?? RISK_LEVEL_LABELS.medium;
+                  const canonical = deptRisk.canonicalOf.get(emp.employeeId);
+                  // §11 — under risk-v2 the badge and the number are the
+                  // canonical classification and مؤشر الخطر (or the status).
+                  const showCanonical = RISK_CONSUMER_AUTHORITY === 'risk-v2' && canonical;
+                  const level = showCanonical
+                    ? (canonical.status === 'ASSESSED' && canonical.classification
+                        ? RISK_LEVEL_LABELS[canonical.classification] ?? RISK_LEVEL_LABELS.medium
+                        : { label: V2_STATUS_LABELS[canonical.status] ?? canonical.status, cls: 'text-slate-400 bg-slate-500/10 border-slate-500/25' })
+                    : RISK_LEVEL_LABELS[emp.riskLevel] ?? RISK_LEVEL_LABELS.medium;
+                  const riskNumber = showCanonical
+                    ? (canonical.status === 'ASSESSED' && canonical.index !== null ? String(canonical.index) : '—')
+                    : String(emp.riskScore);
                   return (
                     <button
                       key={emp.employeeId}
@@ -331,7 +383,7 @@ export function DepartmentHealthDialog({ department, riskData, onClose }: Depart
                         <span className={cn('shrink-0 px-1.5 py-0.5 rounded-full border text-[9px] font-bold', level.cls)}>
                           {level.label}
                         </span>
-                        <span className="shrink-0 text-xs font-bold text-slate-200 tabular-nums">{emp.riskScore}</span>
+                        <span className="shrink-0 text-xs font-bold text-slate-200 tabular-nums">{riskNumber}</span>
                         <span className="shrink-0 flex items-center text-slate-500 group-hover:text-slate-300">
                           {emp.trend === 'declining' ? <TrendingDown className="size-3 text-red-400" />
                             : emp.trend === 'improving' ? <TrendingUp className="size-3 text-emerald-400" />

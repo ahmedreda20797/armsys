@@ -15,10 +15,13 @@
 //      they are never recomputed from today's data.
 //    • Risk values are the canonical computeRisk over month-attributed
 //      factor counts (lib/risk-intelligence/factors) — never a second
-//      formula.
+//      formula. The risk-v2 frame series (§11) rides beside it; the
+//      matrix index is never averaged.
 //    • Missing data is an explicit status — never zero, never silence.
 //    • Every fact references its source record ids (traceability).
 // ══════════════════════════════════════════════════════════════
+
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
 
 /** The authoritative sources the unified timeline consumes. */
 export type HistorySourceModule =
@@ -142,6 +145,14 @@ export interface HistoryBucket {
     finalLevel: 'low' | 'medium' | 'high' | 'critical' | null;
     /** Months inside the bucket with zero monitoring records. */
     monitoringGapMonths: number;
+    /**
+     * The canonical risk-v2 assessment of the frame ENDING at the
+     * bucket's last month (docs/RISK-METHODOLOGY.md §11). null =
+     * unavailable or the frame is not assessed. Carried BESIDE the
+     * legacy aggregates; the index is a matrix position and is never
+     * averaged into the legacy score.
+     */
+    frameAssessment: RiskAssessmentSummary | null;
   };
 
   // ── Quality monitoring (internal followUps) ──
@@ -202,6 +213,26 @@ export interface EmployeeHistoryDataset {
   buckets: HistoryBucket[];
   trend: HistoryTrend;
   timeline: HistoryTimelineEvent[];
+  /**
+   * risk-v2 per-frame series (docs/RISK-METHODOLOGY.md §11): one point
+   * per window month, each the canonical assessment of the 3-month
+   * frame ENDING there. The index is NEVER averaged — the legacy
+   * bucket aggregates above remain the v1 view during validation.
+   */
+  riskFrameSeries: Array<{
+    monthKey: string;
+    status: RiskAssessmentSummary['status'];
+    classification: RiskAssessmentSummary['classification'];
+    index: number | null;
+    confidence: RiskAssessmentSummary['confidence']['level'];
+    assessmentMode: RiskAssessmentSummary['assessmentMode'];
+  }>;
+  /** The classification of the LATEST assessed frame (null when none). */
+  riskClassificationLatest: RiskAssessmentSummary['classification'];
+  /** The WORST classification over assessed frames (null when none). */
+  riskClassificationWorst: RiskAssessmentSummary['classification'];
+  /** Window months whose frame is not ASSESSED (null = the engine could not run). */
+  riskNotAssessedMonths: number | null;
   dataQuality: {
     unattributedRecords: Array<{ collection: string; count: number }>;
     notes: string[];

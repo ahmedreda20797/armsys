@@ -51,6 +51,21 @@ interface RiskCenterResponse {
     openCapas: number;
     overdueCapas: number;
   }>;
+  /** risk-v2 (docs/RISK-METHODOLOGY.md §11) — rides beside the v1 fields. */
+  riskAssessment?: {
+    available: boolean;
+    methodologyVersion: string;
+    configFingerprint: string;
+    assessmentMode: string | null;
+    frame: { from: string; to: string; months: string[] } | null;
+    employees: Array<{
+      employeeId: string;
+      status: string;
+      classification: string | null;
+      index: number | null;
+    }> | null;
+    summary: Record<string, unknown> | null;
+  } | null;
 }
 
 interface NotificationStatsResponse {

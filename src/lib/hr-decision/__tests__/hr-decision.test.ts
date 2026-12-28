@@ -30,6 +30,7 @@ import {
   buildKpiTrendCounters,
   buildProductivityFactors,
 } from '@/lib/hr-decision';
+import { evaluateHrStatus } from '@/lib/hr-decision/status-engine';
 import type {
   EmployeePerformanceDataset,
   TrendDirection,
@@ -727,5 +728,205 @@ describe('§DEAL-DATES — HR productivity uses closedAt, not departureDate', ()
     const report = build(baseDataset({ scores: [100, 100, 100, 100, 100, 100] }));
     const entry = report.scorecard.find((e) => e.category === 'PRODUCTIVITY');
     assert.equal(entry?.availability, 'NOT_AVAILABLE');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────
+//  14) risk-v2 — the methodological assessment beside the legacy
+//      risk (docs/RISK-METHODOLOGY.md §11). The SHIPPED authority is
+//      'risk-v1': today's behaviour byte-identical, the canonical
+//      result carried for comparison. Flipping the authority moves
+//      the two risk rules to the engine's classification, and a
+//      non-assessed status never escalates.
+// ─────────────────────────────────────────────────────────────
+
+import { assessEmployeeRisk } from '@/lib/risk-assessment/assessment';
+import { summarizeAssessment } from '@/lib/risk-assessment/assessment';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
+import { observation, qualityDeduction, attendanceResult, hrDeduction } from '@/lib/risk-assessment/__tests__/fixtures';
+
+/** A canonical v2 summary for the frame ending at the test's MONTH. */
+function v2Summary(
+  records: Partial<Parameters<typeof assessEmployeeRisk>[0]['records']>,
+): RiskAssessmentSummary {
+  return summarizeAssessment(
+    assessEmployeeRisk({
+      employeeId: 'emp_1',
+      records: {
+        followUps: [], observations: [], qualityDeductions: [], hrDeductions: [],
+        complaints: [], capaCases: [], attendanceResults: [], ...records,
+      },
+      endMonth: MONTH,
+      assessmentMode: 'CURRENT',
+      now: NOW,
+      kpiScores: [],
+      departmentMonitored: false,
+    }).assessment,
+  );
+}
+
+/** One clean attendance month — systematic coverage with no incident. */
+const covered = () => [attendanceResult({ id: 'cov', month: MONTH, daily: [] })];
+
+/** One judged (MEDIUM) negative KPI factor — the minimal escalation input. */
+function judgedKpiNegative() {
+  return {
+    category: 'KPI' as const,
+    kind: 'NEGATIVE' as const,
+    severity: 'MEDIUM' as const,
+    signalAr: 'نتيجة الأداء أقل من الهدف المُهيّأ',
+    value: 90,
+    unit: 'points' as const,
+    comparisonAr: null,
+    thresholdBasis: 'CONFIGURED' as const,
+    thresholdValue: TARGET,
+    ruleId: 'TEST_KPI_BELOW_TARGET',
+  };
+}
+
+/** v2: ASSESSED critical (5 verified critical quality incidents, S4×L4). */
+const criticalAssessment = () => v2Summary({
+  observations: [1, 2, 3, 4, 5].map((n) =>
+    observation({ id: `o${n}`, severity: 'critical', month: MONTH, observationDate: `1${n}/09/2026` })),
+  attendanceResults: covered(),
+});
+
+/** v2: PENDING_VERIFICATION (an unresolved HR deduction, nothing verified). */
+const pendingAssessment = () => v2Summary({
+  hrDeductions: [hrDeduction({ id: 'h-pending', status: 'pending', month: MONTH, deductionDate: `${MONTH}-10` })],
+  attendanceResults: covered(),
+});
+
+/** v1 factors that drive computeRisk to critical on their own. */
+function criticalV1Dataset() {
+  const criticalFollowUps = Array.from({ length: 6 }, (_, i) =>
+    followUpFixture({ id: `fc${i}`, priorityLevel: 'critical', status: 'open' }));
+  const dataset = baseDataset({
+    scores: [100, 100, 100, 100, 100, 90],
+    followUps: { total: 6, completed: 0, overdue: 6, completionRate: 0, relationship: 'CONFIRMED' },
+    attendance: {
+      status: 'AVAILABLE',
+      source: 'attendanceResults',
+      result: {
+        month: MONTH,
+        workDays: 22, presentDays: 12, lateDays: 0, absentDays: 10,
+        exemptDays: 0, unaccountedDays: 0, totalMinutesLate: 0,
+        lateDeductionDays: 0, absenceDeductionDays: 10, attendanceDeductionDays: 10,
+        compliance: 55, engineVersion: 'attendance-v1', generatedAt: null,
+      },
+    },
+  });
+  return { dataset, criticalFollowUps };
+}
+
+describe('risk-v2 beside the legacy risk (§11)', () => {
+  it('the shipped authority is risk-v1 — the canonical assessment is carried but decides nothing', () => {
+    const { dataset, criticalFollowUps } = criticalV1Dataset();
+    // A critical canonical assessment exists, but under risk-v1 the
+    // rules read the legacy level. The legacy level here is ALSO
+    // critical (60 points) — so build a case where they DISAGREE:
+    // clean legacy signals, critical canonical result.
+    const cleanDataset = baseDataset({ scores: [100, 100, 100, 100, 100, 100] });
+    const report = buildHrEmployeeDecisionReport({
+      monthKey: MONTH,
+      targetScore: TARGET,
+      dataset: cleanDataset,
+      followUps: [],
+      capaCases: [],
+      hrMonth: null,
+      now: NOW,
+      riskAssessment: criticalAssessment(),
+    });
+    assert.equal(report.executive.riskBasis, 'risk-v1');
+    assert.equal(report.executive.riskAssessment?.classification, 'critical');
+    assert.equal(report.executive.status, 'STABLE', 'a critical v2 result must NOT escalate under the risk-v1 authority');
+    // The legacy fields keep their meaning (clean legacy risk).
+    assert.equal(report.executive.riskLevel, 'low');
+  });
+
+  it('no canonical assessment → riskAssessment null (unavailable, never "no risk"), legacy rules unchanged', () => {
+    const report = build(baseDataset({ scores: [100, 100, 100, 100, 100, 100] }));
+    assert.equal(report.executive.riskAssessment, null);
+    assert.equal(report.executive.riskBasis, 'risk-v1');
+    assert.equal(report.executive.status, 'STABLE');
+  });
+
+  it('the critical legacy rule keeps its legacy wording under the risk-v1 authority (test 13 unchanged)', () => {
+    const { dataset, criticalFollowUps } = criticalV1Dataset();
+    const report = build(dataset, criticalFollowUps);
+    assert.equal(report.executive.status, 'MANAGEMENT_REVIEW');
+    assert.equal(report.executive.riskLevel, 'critical');
+    assert.ok(report.executive.riskScore >= 51);
+  });
+
+  it('under the risk-v2 authority an ASSESSED critical classification escalates, with the engine wording', () => {
+    const { dataset, criticalFollowUps } = criticalV1Dataset();
+    const report = buildHrEmployeeDecisionReport({
+      monthKey: MONTH,
+      targetScore: TARGET,
+      dataset,
+      followUps: criticalFollowUps,
+      capaCases: [],
+      hrMonth: null,
+      now: NOW,
+      riskAssessment: criticalAssessment(),
+      riskAuthority: 'risk-v2',
+    } as never);
+    assert.equal(report.executive.riskBasis, 'risk-v2');
+    assert.equal(report.executive.status, 'MANAGEMENT_REVIEW');
+    assert.ok(report.action.rationaleAr.includes('risk-v2'));
+    assert.ok(!report.action.rationaleAr.includes('51'), 'no legacy band number under the v2 wording');
+  });
+
+  it('under the risk-v2 authority a non-assessed status NEVER escalates', () => {
+    // Direct probe: the legacy engine says critical, the canonical
+    // assessment is PENDING_VERIFICATION. The risk rule must not fire
+    // — the single weak dimension falls back to coaching.
+    const evaluation = evaluateHrStatus({
+      factors: [judgedKpiNegative()],
+      kpi: { currentScore: 100, belowTarget: false, monthsWithScore: 1, consecutiveBelowTarget: 0, consecutiveDecliningSteps: 0, direction: 'STABLE', momDeltaPoints: 0 },
+      riskScore: 60,
+      riskLevel: 'critical',
+      riskAssessment: pendingAssessment(),
+      riskAuthority: 'risk-v2',
+    });
+    assert.equal(evaluation.riskAssessment?.status, 'PENDING_VERIFICATION');
+    assert.notEqual(evaluation.status, 'MANAGEMENT_REVIEW');
+    assert.equal(evaluation.status, 'NEEDS_COACHING');
+  });
+
+  it('under the risk-v1 authority the same probe escalates — proving the authority is what changed', () => {
+    const evaluation = evaluateHrStatus({
+      factors: [judgedKpiNegative()],
+      kpi: { currentScore: 100, belowTarget: false, monthsWithScore: 1, consecutiveBelowTarget: 0, consecutiveDecliningSteps: 0, direction: 'STABLE', momDeltaPoints: 0 },
+      riskScore: 60,
+      riskLevel: 'critical',
+      riskAssessment: pendingAssessment(),
+      riskAuthority: 'risk-v1',
+    });
+    assert.equal(evaluation.status, 'MANAGEMENT_REVIEW');
+  });
+
+  it('the high-risk wording under risk-v2 references the engine, not the legacy band', () => {
+    // Direct status-engine probe — v1 high, v2 assessed high.
+    // Five approved deductions (S2 x L4) -> matrix cell 8 -> index 25 -> high.
+    const highAssessment = v2Summary({
+      qualityDeductions: [1, 2, 3, 4, 5].map((n) =>
+        qualityDeduction({ id: `q${n}`, month: MONTH, date: `1${n}/09/2026` })),
+      attendanceResults: covered(),
+    });
+    assert.equal(highAssessment.classification, 'high');
+    const evaluation = evaluateHrStatus({
+      factors: [judgedKpiNegative()],
+      kpi: { currentScore: 100, belowTarget: false, monthsWithScore: 1, consecutiveBelowTarget: 0, consecutiveDecliningSteps: 0, direction: 'STABLE', momDeltaPoints: 0 },
+      riskScore: 40,
+      riskLevel: 'high',
+      riskAssessment: highAssessment,
+      riskAuthority: 'risk-v2',
+    });
+    assert.equal(evaluation.riskBasis, 'risk-v2');
+    assert.equal(evaluation.matchedRuleId, 'STATUS_HIGH_RISK_LEVEL');
+    assert.ok(evaluation.matchedRuleAr.includes('risk-v2'), evaluation.matchedRuleAr);
+    assert.ok(!evaluation.matchedRuleAr.includes('26'));
   });
 });

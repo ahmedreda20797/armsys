@@ -5,8 +5,17 @@
 export {
   buildExecutiveInsights,
   INSIGHT_THRESHOLDS,
+  resolveRiskHeadcountRule,
+  riskHeadcountFrame,
 } from './engine';
-export type { ExecutiveInsight, InsightKind, InsightLevel, InsightsInput } from './engine';
+export type {
+  ExecutiveInsight,
+  InsightKind,
+  InsightLevel,
+  InsightsInput,
+  RiskHeadcountFrame,
+  RiskHeadcountRule,
+} from './engine';
 
 export {
   buildExecutiveInsightsForScope,

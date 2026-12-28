@@ -30,6 +30,17 @@ import type {
   TrendDirection,
   OperationalStatus,
 } from '@/lib/aocc/types';
+import type { RiskConsumerAuthority } from '@/lib/risk-assessment/consumer';
+import {
+  aoccEffectiveRiskLevel,
+  aoccRiskAuthority,
+  aoccRiskCompositeInput,
+  aoccRiskRowFromCorrelation,
+  aoccRiskRowOf,
+  aoccRiskSortKey,
+  aoccRiskStatement,
+  type AoccRiskAssessmentRow,
+} from '@/lib/aocc/risk-authority';
 
 // ═══════════════════════════════════════════════════════════════
 //  Helpers
@@ -92,7 +103,7 @@ function countEmployeeIssues(employeeId: string, data: RawDataBundle): number {
  * Collect and normalize operational events from all data sources.
  * Each record becomes an OperationalEvent with the common structure.
  */
-export function collectEvents(data: RawDataBundle): OperationalEvent[] {
+export function collectEvents(data: RawDataBundle, authorityOverride?: RiskConsumerAuthority): OperationalEvent[] {
   const events: OperationalEvent[] = [];
 
   // ── CAPA Events ──
@@ -253,13 +264,21 @@ export function collectEvents(data: RawDataBundle): OperationalEvent[] {
   });
 
   // ── Risk Center Events ──
+  // risk-v2 (§11): under the risk-v2 authority an event exists only for
+  // an ASSESSED canonical critical/high classification — a pending or
+  // insufficient-data employee is never escalated. The legacy rows are
+  // read verbatim under risk-v1.
+  const authority = aoccRiskAuthority(authorityOverride);
   data.riskEmployees.forEach((emp: any) => {
-    if (emp.riskLevel === 'critical' || emp.riskLevel === 'high') {
+    const canonical = aoccRiskRowOf(data.riskAssessmentEmployees as AoccRiskAssessmentRow[] | undefined, emp.employeeId);
+    const level = aoccEffectiveRiskLevel(emp.riskLevel, canonical, authority);
+    if (level === 'critical' || level === 'high') {
       const employeeIssueCount = countEmployeeIssues(emp.employeeId, data);
+      const isCritical = level === 'critical';
       events.push({
         id: `risk-${emp.employeeId}`,
-        type: emp.riskLevel === 'critical' ? 'risk_critical' : 'risk_high',
-        severity: emp.riskLevel === 'critical' ? 'critical' : 'high',
+        type: isCritical ? 'risk_critical' : 'risk_high',
+        severity: isCritical ? 'critical' : 'high',
         timestamp: emp.lastActivity || new Date().toISOString(),
         employeeId: emp.employeeId,
         employeeName: emp.employeeName,
@@ -269,11 +288,14 @@ export function collectEvents(data: RawDataBundle): OperationalEvent[] {
         actionUrl: null,
         targetPage: 'riskCenter',
         status: 'open',
-        title: `${emp.employeeName} — مخاطر ${emp.riskLevel === 'critical' ? 'حرجة' : 'عالية'}`,
-        description: `درجة المخاطر: ${emp.riskScore}`,
+        title: `${emp.employeeName} — مخاطر ${isCritical ? 'حرجة' : 'عالية'}`,
+        // v1 text preserved byte-for-byte; the canonical statement only under v2.
+        description: authority === 'risk-v1' || !canonical
+          ? `درجة المخاطر: ${emp.riskScore}`
+          : aoccRiskStatement(emp.riskScore, canonical, authority),
         metadata: {
-          riskScore: emp.riskScore,
-          riskLevel: emp.riskLevel,
+          riskScore: aoccRiskCompositeInput(emp.riskScore, canonical, authority),
+          riskLevel: level,
           trend: emp.trend,
           employeeIssueCount,
           openCases: emp.openCases,
@@ -412,8 +434,8 @@ const REASON_TEXT: Record<string, string> = {
  * Generate a unified, priority-sorted action queue from collected events.
  * Each action includes reason, suggested action, and navigation target.
  */
-export function generateActions(events: OperationalEvent[]): ActionItem[] {
-  const scored = scoreAndSortEvents(events);
+export function generateActions(events: OperationalEvent[], authority?: RiskConsumerAuthority): ActionItem[] {
+  const scored = scoreAndSortEvents(events, authority);
 
   const actions: ActionItem[] = scored.map((scored) => {
     const event = scored.event;
@@ -453,10 +475,15 @@ export function generateActions(events: OperationalEvent[]): ActionItem[] {
  * Correlate all data for a single employee across modules.
  * Produces a unified operational picture.
  */
-export function correlateEmployee(employeeId: string, data: RawDataBundle): EmployeeCorrelation | null {
+export function correlateEmployee(employeeId: string, data: RawDataBundle, authorityOverride?: RiskConsumerAuthority): EmployeeCorrelation | null {
   // Find employee in risk center data
   const riskEmp = data.riskEmployees.find((e) => e.employeeId === employeeId);
   if (!riskEmp) return null;
+
+  // risk-v2 (§11) — the canonical result beside the legacy level.
+  const authority = aoccRiskAuthority(authorityOverride);
+  const canonical = aoccRiskRowOf(data.riskAssessmentEmployees as AoccRiskAssessmentRow[] | undefined, employeeId);
+  const effectiveLevel = aoccEffectiveRiskLevel(riskEmp.riskLevel, canonical, authority);
 
   // Gather cross-module data
   const employeeCapas = data.capaItems.filter((c) => c.employeeId === employeeId);
@@ -472,7 +499,13 @@ export function correlateEmployee(employeeId: string, data: RawDataBundle): Empl
 
   // Count affected modules
   const affectedModules: SourceModule[] = [];
-  if (riskEmp.riskScore > 0) affectedModules.push('riskCenter');
+  // risk-v2: the riskCenter module counts when the canonical engine has
+  // something to say (ASSESSED or PENDING_VERIFICATION); risk-v1: today's
+  // score > 0 test, byte-identical.
+  const riskModuleActive = authority === 'risk-v1' || !canonical
+    ? riskEmp.riskScore > 0
+    : canonical.status === 'ASSESSED' || canonical.status === 'PENDING_VERIFICATION';
+  if (riskModuleActive) affectedModules.push('riskCenter');
   if (employeeCapas.length > 0) affectedModules.push('capa');
   if (employeeComplaints.length > 0) affectedModules.push('complaints');
   if (employeeFollowUps.length > 0) affectedModules.push('followUps');
@@ -489,8 +522,10 @@ export function correlateEmployee(employeeId: string, data: RawDataBundle): Empl
 
   // Determine operational status
   const openActions = overdueCapas.length + criticalComplaints.length + overdueFollowUps.length;
+  // risk-v2: the canonical classification (or none) drives the status —
+  // a non-assessed employee never lands in critical/at_risk through risk.
   const operationalStatus: OperationalStatus = determineOperationalStatus(
-    riskEmp.riskLevel,
+    effectiveLevel,
     openActions,
     affectedModules.length
   );
@@ -505,7 +540,7 @@ export function correlateEmployee(employeeId: string, data: RawDataBundle): Empl
     followUps: employeeFollowUps.length,
     overdueFollowUps: overdueFollowUps.length,
     attendanceIssues,
-  });
+  }, authority === 'risk-v1' ? undefined : effectiveLevel);
 
   return {
     employeeId: riskEmp.employeeId,
@@ -514,6 +549,9 @@ export function correlateEmployee(employeeId: string, data: RawDataBundle): Empl
     position: riskEmp.position || null,
     riskScore: riskEmp.riskScore,
     riskLevel: riskEmp.riskLevel as PriorityLevel,
+    riskStatus: canonical?.status ?? null,
+    riskClassification: canonical?.classification ?? null,
+    riskIndex: canonical?.index ?? null,
     trend: (riskEmp.trend === 'increasing' ? 'declining' : riskEmp.trend === 'improving' ? 'improving' : 'stable') as TrendDirection,
     attendanceIssues,
     lateCount,
@@ -537,7 +575,7 @@ export function correlateEmployee(employeeId: string, data: RawDataBundle): Empl
 
 /** Determine operational status from risk level, open actions, and module count */
 function determineOperationalStatus(
-  riskLevel: string,
+  riskLevel: string | null,
   openActions: number,
   moduleCount: number
 ): OperationalStatus {
@@ -547,8 +585,13 @@ function determineOperationalStatus(
   return 'healthy';
 }
 
-/** Generate targeted recommendations for an employee based on their correlation data */
-function generateEmployeeRecommendations(emp: any, counts: Record<string, number>): string[] {
+/** Generate targeted recommendations for an employee based on their correlation data.
+ *  `effectiveRiskLevel` is given only under the risk-v2 authority (§11). */
+function generateEmployeeRecommendations(
+  emp: any,
+  counts: Record<string, number>,
+  effectiveRiskLevel?: string | null,
+): string[] {
   const recs: string[] = [];
 
   if (counts.overdueCapas > 0) {
@@ -569,7 +612,12 @@ function generateEmployeeRecommendations(emp: any, counts: Record<string, number
   if (emp.trend === 'increasing') {
     recs.push('الاتجاه في تدهور — مراجعة عاجلة');
   }
-  if (recs.length === 0 && emp.riskScore > 10) {
+  // risk-v1: the legacy score test, unchanged. risk-v2: an ASSESSED
+  // medium-or-above classification (never a non-assessed employee).
+  const riskWarrantsFollowUp = effectiveRiskLevel === undefined
+    ? emp.riskScore > 10
+    : effectiveRiskLevel === 'medium' || effectiveRiskLevel === 'high' || effectiveRiskLevel === 'critical';
+  if (recs.length === 0 && riskWarrantsFollowUp) {
     recs.push('متابعة دورية للحفاظ على التحسن');
   }
 
@@ -577,13 +625,31 @@ function generateEmployeeRecommendations(emp: any, counts: Record<string, number
 }
 
 /** Correlate all high/critical risk employees */
-export function correlateAllEmployees(data: RawDataBundle): EmployeeCorrelation[] {
+export function correlateAllEmployees(data: RawDataBundle, authorityOverride?: RiskConsumerAuthority): EmployeeCorrelation[] {
+  const authority = aoccRiskAuthority(authorityOverride);
   return data.riskEmployees
-    .filter((e) => e.riskLevel === 'critical' || e.riskLevel === 'high')
+    .filter((e) => {
+      const canonical = aoccRiskRowOf(data.riskAssessmentEmployees as AoccRiskAssessmentRow[] | undefined, e.employeeId);
+      const level = aoccEffectiveRiskLevel(e.riskLevel, canonical, authority);
+      return level === 'critical' || level === 'high';
+    })
     .slice(0, 12)
-    .map((e) => correlateEmployee(e.employeeId, data))
+    .map((e) => correlateEmployee(e.employeeId, data, authority))
     .filter((c): c is EmployeeCorrelation => c !== null)
-    .sort((a, b) => b.openActions - a.openActions || b.riskScore - a.riskScore);
+    // Open actions first; the risk tiebreak follows the authority —
+    // legacy score under risk-v1, classification rank then index under risk-v2.
+    .sort((a, b) => {
+      const byActions = b.openActions - a.openActions;
+      if (byActions !== 0) return byActions;
+      const [rankA, indexA] = aoccRiskSortKey(a.riskScore, canonicalOf(a, data), authority);
+      const [rankB, indexB] = aoccRiskSortKey(b.riskScore, canonicalOf(b, data), authority);
+      return rankB - rankA || indexB - indexA;
+    });
+}
+
+/** The canonical row behind a correlation (risk-v2), or null. */
+function canonicalOf(c: Pick<EmployeeCorrelation, 'employeeId'>, data: RawDataBundle): AoccRiskAssessmentRow | null {
+  return aoccRiskRowOf(data.riskAssessmentEmployees as AoccRiskAssessmentRow[] | undefined, c.employeeId);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -594,7 +660,7 @@ export function correlateAllEmployees(data: RawDataBundle): EmployeeCorrelation[
  * Analyze department health using multi-factor scoring.
  * Factors: attendance, complaints, quality, CAPA, risk, pending requests.
  */
-export function analyzeDepartmentHealth(deptName: string, data: RawDataBundle): DepartmentHealth {
+export function analyzeDepartmentHealth(deptName: string, data: RawDataBundle, authorityOverride?: RiskConsumerAuthority): DepartmentHealth {
   const deptToday = (data.stats.deptTodayStats || []).find((d: any) => d.name === deptName || d.department === deptName) || {};
   const deptAnalysis = data.departmentAnalysis?.[deptName] || {};
 
@@ -613,7 +679,15 @@ export function analyzeDepartmentHealth(deptName: string, data: RawDataBundle): 
   });
 
   const overdueCapas = deptCapas.filter((c) => isOverdue(c));
-  const riskCount = data.riskEmployees.filter((e) => e.department === deptName && (e.riskLevel === 'critical' || e.riskLevel === 'high')).length;
+  // risk-v2 (§11): the risk count is a CLASSIFICATION count over the
+  // department's ASSESSED employees (critical + high) — never an average.
+  const authority = aoccRiskAuthority(authorityOverride);
+  const canonicalRows = data.riskAssessmentEmployees as AoccRiskAssessmentRow[] | undefined;
+  const deptRiskEmployees = data.riskEmployees.filter((e) => e.department === deptName);
+  const riskCount = deptRiskEmployees.filter((e) => {
+    const level = aoccEffectiveRiskLevel(e.riskLevel, aoccRiskRowOf(canonicalRows, e.employeeId), authority);
+    return level === 'critical' || level === 'high';
+  }).length;
   const openActions = overdueCapas.length + deptComplaints.filter((c) => c.severity === 'critical').length;
   const pendingRequests = (data.stats.pendingRequestsDetails || []).filter((r: any) => r.employeeDepartment === deptName).length;
 
@@ -641,7 +715,21 @@ export function analyzeDepartmentHealth(deptName: string, data: RawDataBundle): 
     deptComplaints.filter((c) => c.severity === 'critical').length + riskCount;
 
   // ── Trend ──
-  const trend: TrendDirection = deptAnalysis.avgScore > 30 ? 'declining' : deptAnalysis.avgScore < 10 ? 'improving' : 'stable';
+  // risk-v1: the department's AVERAGE legacy score (today's heuristic).
+  // risk-v2: the department's classification COUNTS — any Critical →
+  // declining, any High → stable, assessed with neither → improving,
+  // nobody assessed → stable (unknown is never a verdict).
+  let trend: TrendDirection;
+  if (authority === 'risk-v1' || !canonicalRows) {
+    trend = deptAnalysis.avgScore > 30 ? 'declining' : deptAnalysis.avgScore < 10 ? 'improving' : 'stable';
+  } else {
+    const deptClassifications = deptRiskEmployees
+      .map((e) => aoccRiskRowOf(canonicalRows, e.employeeId))
+      .filter((row): row is AoccRiskAssessmentRow => row !== null && row.status === 'ASSESSED' && row.classification !== null);
+    const hasCritical = deptClassifications.some((row) => row.classification === 'critical');
+    const hasHigh = deptClassifications.some((row) => row.classification === 'high');
+    trend = hasCritical ? 'declining' : hasHigh || deptClassifications.length === 0 ? 'stable' : 'improving';
+  }
 
   // ── Recommended action ──
   let recommendedAction: string | null = null;
@@ -678,10 +766,10 @@ export function analyzeDepartmentHealth(deptName: string, data: RawDataBundle): 
 }
 
 /** Analyze all departments from home stats */
-export function analyzeAllDepartments(data: RawDataBundle): DepartmentHealth[] {
+export function analyzeAllDepartments(data: RawDataBundle, authorityOverride?: RiskConsumerAuthority): DepartmentHealth[] {
   const deptToday = data.stats.deptTodayStats || [];
   return deptToday
-    .map((d: any) => analyzeDepartmentHealth(d.name || d.department, data))
+    .map((d: any) => analyzeDepartmentHealth(d.name || d.department, data, authorityOverride))
     .sort((a, b) => a.healthScore - b.healthScore); // worst first
 }
 
@@ -696,11 +784,18 @@ export function analyzeAllDepartments(data: RawDataBundle): DepartmentHealth[] {
 export function generateRecommendations(
   correlations: EmployeeCorrelation[],
   actions: ActionItem[],
-  data: RawDataBundle
+  data: RawDataBundle,
+  authorityOverride?: RiskConsumerAuthority,
 ): OperationalRecommendation[] {
   const recs: OperationalRecommendation[] = [];
 
   // ── Recommendation 1: Employees with 3+ affected modules → holistic investigation ──
+  // risk-v2 (§11): the evidence names the canonical statement, not a score.
+  const authority = aoccRiskAuthority(authorityOverride);
+  const riskEvidenceOf = (c: EmployeeCorrelation): string =>
+    authority === 'risk-v1'
+      ? `مخاطر: ${c.riskScore}`
+      : `مخاطر: ${aoccRiskStatement(c.riskScore, aoccRiskRowFromCorrelation(c), authority)}`;
   correlations
     .filter((c) => c.affectedModules.length >= 3)
     .slice(0, 3)
@@ -717,7 +812,7 @@ export function generateRecommendations(
         actionLabel: 'فتح ملف الموظف',
         actionUrl: null,
         targetPage: 'riskCenter',
-        evidence: `مخاطر: ${c.riskScore}، كابا: ${c.capaCount}، شكاوى: ${c.complaints}، متابعات: ${c.followUps}`,
+        evidence: `${riskEvidenceOf(c)}، كابا: ${c.capaCount}، شكاوى: ${c.complaints}، متابعات: ${c.followUps}`,
         evidenceCount: c.affectedModules.length,
         linkedRecordIds: [c.employeeId],
       });
@@ -796,7 +891,12 @@ export function generateRecommendations(
         actionLabel: 'جدولة توجيه',
         actionUrl: null,
         targetPage: 'followUps',
-        evidence: `${c.attendanceIssues} مشاكل حضور، درجة المخاطر: ${c.riskScore}`,
+        // v1 text preserved byte-for-byte; the canonical statement only under v2.
+        evidence: `${c.attendanceIssues} مشاكل حضور، ${
+          authority === 'risk-v1'
+            ? `درجة المخاطر: ${c.riskScore}`
+            : aoccRiskStatement(c.riskScore, aoccRiskRowFromCorrelation(c), authority)
+        }`,
         evidenceCount: c.attendanceIssues,
         linkedRecordIds: [c.employeeId],
       });
@@ -958,7 +1058,8 @@ export function generateExecutiveIntelligence(
   actions: ActionItem[],
   correlations: EmployeeCorrelation[],
   departments: DepartmentHealth[],
-  data: RawDataBundle
+  data: RawDataBundle,
+  authorityOverride?: RiskConsumerAuthority,
 ): ExecutiveIntelligence {
   const stats = data.stats || {};
   const today = todayStr();
@@ -979,9 +1080,18 @@ export function generateExecutiveIntelligence(
   // Worst department
   const worstDepartment = departments.length > 0 ? departments[0] : null;
 
-  // Escalation candidates (top 3 by openActions + riskScore)
+  // Escalation candidates (top 3 by openActions, then the authority's
+  // risk tiebreak — legacy score under risk-v1, classification rank
+  // then index under risk-v2)
+  const escalationAuthority = aoccRiskAuthority(authorityOverride);
   const escalationCandidates = [...correlations]
-    .sort((a, b) => b.openActions - a.openActions || b.riskScore - a.riskScore)
+    .sort((a, b) => {
+      const byActions = b.openActions - a.openActions;
+      if (byActions !== 0) return byActions;
+      const [rankA, indexA] = aoccRiskSortKey(a.riskScore, aoccRiskRowFromCorrelation(a), escalationAuthority);
+      const [rankB, indexB] = aoccRiskSortKey(b.riskScore, aoccRiskRowFromCorrelation(b), escalationAuthority);
+      return rankB - rankA || indexB - indexA;
+    })
     .slice(0, 3);
 
   // KPI trends

@@ -31,8 +31,9 @@ import {
 } from '../../__tests__/m01-test-support';
 import {
   aggregateDimension, bandFromComplianceRows, bandFromRiskLevels, computeCompleteness,
-  computeConfidence, findingSignature, maturityFromBand, recomputeAssessment,
+  computeConfidence, findingSignature, maturityFromBand, recomputeAssessment, resolveRiskLinkLevels,
 } from '../scoring';
+import { RISK_CONSUMER_AUTHORITY } from '@/lib/risk-assessment/methodology.v2';
 import {
   detectGaps, followUpGaps, MAX_ACTIVE_QUESTIONS, selectQuestionsForWave,
   validateAnswer, voidedGapKindsOnAnswer, type CriterionDataProbe,
@@ -277,6 +278,63 @@ describe('Phase 3B — assessment engine (dimensions, weights, N/A, insufficient
     assert.equal(bandFromRiskLevels(['low', 'low']), 3);
     assert.equal(bandFromRiskLevels(['critical', 'low']), 1.5);
     assert.equal(bandFromRiskLevels(['critical']), 0);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════
+//  Risk link — WHICH levels feed the band (§11 consumer authority)
+//  risk-v1 (shipped): every legacy level, exactly today.
+//  risk-v2: ASSESSED employees only; the rest are reported.
+// ══════════════════════════════════════════════════════════════
+
+describe('corporate assessment — risk link levels under the consumer authority', () => {
+  // Four employees: legacy gives all four a level; the canonical
+  // engine assessed ONE (critical), and could not assess the others.
+  const V1 = ['low', 'low', 'high', 'low'] as const;
+  const V2 = { available: true, levels: ['critical' as const], employees: 4 };
+
+  it("the shipped authority is 'risk-v1'", () => {
+    assert.equal(RISK_CONSUMER_AUTHORITY, 'risk-v1');
+  });
+
+  it('risk-v1 reads the legacy levels only — the canonical result is ignored', () => {
+    const resolved = resolveRiskLinkLevels({ v1Levels: V1, v2: V2 });
+    assert.equal(resolved.basis, 'risk-v1');
+    assert.equal(resolved.fellBack, false);
+    assert.deepEqual(resolved.levels, [...V1]);
+    assert.equal(resolved.notAssessed, 0);
+    assert.equal(bandFromRiskLevels(resolved.levels), bandFromRiskLevels([...V1]), "today's band, unchanged");
+  });
+
+  it('risk-v2 reads ASSESSED employees only and reports the rest', () => {
+    const resolved = resolveRiskLinkLevels({ v1Levels: V1, v2: V2, authority: 'risk-v2' });
+    assert.equal(resolved.basis, 'risk-v2');
+    assert.equal(resolved.fellBack, false);
+    assert.deepEqual(resolved.levels, ['critical']);
+    assert.equal(resolved.notAssessed, 3);
+    assert.equal(bandFromRiskLevels(resolved.levels), 0, 'one assessed critical employee → the critical band');
+  });
+
+  it('risk-v2 with NO assessed employee → no band (INSUFFICIENT_DATA), never the legacy average', () => {
+    const resolved = resolveRiskLinkLevels({ v1Levels: V1, v2: { available: true, levels: [], employees: 4 }, authority: 'risk-v2' });
+    assert.equal(resolved.basis, 'risk-v2');
+    assert.deepEqual(resolved.levels, []);
+    assert.equal(resolved.notAssessed, 4);
+    assert.equal(bandFromRiskLevels(resolved.levels), null, 'missing data is never converted into a band');
+  });
+
+  it('a non-assessed employee is never read as "low" to pull the band up', () => {
+    const resolved = resolveRiskLinkLevels({ v1Levels: V1, v2: { available: true, levels: ['high'], employees: 4 }, authority: 'risk-v2' });
+    assert.equal(bandFromRiskLevels(resolved.levels), 1, 'the three non-assessed employees do not dilute the one "high"');
+  });
+
+  it('falls back to the legacy levels — DISCLOSED — when the canonical engine did not run', () => {
+    for (const v2 of [null, { available: false, levels: [], employees: 4 }] as const) {
+      const resolved = resolveRiskLinkLevels({ v1Levels: V1, v2, authority: 'risk-v2' });
+      assert.equal(resolved.basis, 'risk-v1');
+      assert.equal(resolved.fellBack, true);
+      assert.deepEqual(resolved.levels, [...V1]);
+    }
   });
 });
 

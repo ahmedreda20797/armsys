@@ -35,6 +35,8 @@
 // ══════════════════════════════════════════════════════════════
 
 import type { RiskLevel } from '@/lib/metrics/riskMetrics';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
+import type { RiskConsumerAuthority } from '@/lib/risk-assessment/consumer';
 import type { KpiValueBasis, KpiReportRowStatus } from '@/lib/kpi-reporting';
 import type { TrendDirection } from '@/lib/performance-intelligence';
 
@@ -188,9 +190,21 @@ export interface HrStatusEvaluation {
   /** Arabic explanation of the matched rule. */
   matchedRuleAr: string;
   factors: HrDecisionFactor[];
-  /** Canonical risk engine result (existing weights/bands, reused). */
+  /** Legacy risk engine result (risk-v1 — existing weights/bands). Meaning unchanged. */
   riskScore: number;
   riskLevel: RiskLevel;
+  /**
+   * Which engine the two risk rules read (docs/RISK-METHODOLOGY.md §11).
+   * `risk-v1` until risk-v2 is validated — then the legacy fields above
+   * stay for reference and this says the rules read the canonical one.
+   */
+  riskBasis: RiskConsumerAuthority;
+  /**
+   * The canonical risk-v2 assessment when it could be computed. null =
+   * unavailable — never "no risk". Under `risk-v1` it is carried for
+   * comparison and decides nothing.
+   */
+  riskAssessment: RiskAssessmentSummary | null;
   /** Repeated below-target KPI months ending at the current period. */
   consecutiveKpiBelowTarget: number;
   /** Declining consecutive KPI steps ending at the current period. */
@@ -250,8 +264,13 @@ export interface HrDecisionExecutiveSummary {
   trendDirection: TrendDirection | null;
   /** Month-over-month delta in KPI percentage points (null when not comparable). */
   momDeltaPoints: number | null;
+  /** Legacy risk engine result (risk-v1). Meaning unchanged. */
   riskLevel: RiskLevel;
   riskScore: number;
+  /** Which engine the risk rules read (docs/RISK-METHODOLOGY.md §11). */
+  riskBasis: RiskConsumerAuthority;
+  /** The canonical risk-v2 assessment (null = unavailable — never "no risk"). */
+  riskAssessment: RiskAssessmentSummary | null;
 }
 
 export interface HrDecisionTrendSection {

@@ -15,6 +15,8 @@
 //    • Critical findings never disappear into a dimension average.
 // ══════════════════════════════════════════════════════════════
 
+import { RISK_CONSUMER_AUTHORITY } from '@/lib/risk-assessment/methodology.v2';
+import type { RiskConsumerAuthority } from '@/lib/risk-assessment/consumer';
 import { DIMENSION_LABELS, TOPIC_KEYWORDS } from './types';
 import type {
   AssessmentCompleteness, AssessmentCriterionResult, AssessmentDimension,
@@ -59,6 +61,48 @@ export function bandFromRiskLevels(
   const points: number[] = levels.map((l) => (l === 'low' ? 3 : l === 'medium' ? 2 : l === 'high' ? 1 : 0));
   const avg = points.reduce((s: number, p: number) => s + p, 0) / points.length;
   return Math.round(avg * 100) / 100;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  Risk link — WHICH engine's levels feed the band
+//  (docs/RISK-METHODOLOGY.md §11 consumer authority)
+//
+//  risk-v1 (shipped): the legacy level of every employee with a
+//  legacy result — exactly today's behaviour.
+//  risk-v2: the canonical classification of ASSESSED employees ONLY.
+//  A non-assessed employee has no classification, is never read as
+//  "low", and is reported as a count. When the canonical engine is
+//  unavailable the legacy levels run and the fallback is disclosed.
+// ─────────────────────────────────────────────────────────────
+
+export type RiskLinkLevel = 'low' | 'medium' | 'high' | 'critical';
+
+export interface RiskLinkLevels {
+  basis: RiskConsumerAuthority;
+  /** risk-v2 is the authority but produced no usable result → the legacy levels ran. */
+  fellBack: boolean;
+  /** The levels `bandFromRiskLevels` reads. */
+  levels: RiskLinkLevel[];
+  /** In-scope employees WITHOUT an assessment (0 under risk-v1). */
+  notAssessed: number;
+}
+
+export function resolveRiskLinkLevels(input: {
+  /** Legacy levels (risk-intelligence) — one per employee with a legacy result. */
+  v1Levels: ReadonlyArray<RiskLinkLevel>;
+  /** The canonical frame result — null when the engine did not run. */
+  v2: { available: boolean; levels: ReadonlyArray<RiskLinkLevel>; employees: number } | null;
+  authority?: RiskConsumerAuthority;
+}): RiskLinkLevels {
+  const authority = input.authority ?? RISK_CONSUMER_AUTHORITY;
+  if (authority === 'risk-v1') return { basis: 'risk-v1', fellBack: false, levels: [...input.v1Levels], notAssessed: 0 };
+  if (!input.v2?.available) return { basis: 'risk-v1', fellBack: true, levels: [...input.v1Levels], notAssessed: 0 };
+  return {
+    basis: 'risk-v2',
+    fellBack: false,
+    levels: [...input.v2.levels],
+    notAssessed: Math.max(0, input.v2.employees - input.v2.levels.length),
+  };
 }
 
 /**

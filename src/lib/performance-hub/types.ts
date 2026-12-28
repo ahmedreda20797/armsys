@@ -27,6 +27,7 @@
 
 import type { EmployeePerformanceDataset } from '@/lib/performance-intelligence';
 import type { RiskLevel, RiskResult } from '@/lib/metrics';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
 import type { EmployeeHrMonthSummary } from '@/lib/employee-performance';
 
 // ─────────────────────────────────────────────────────────────
@@ -376,6 +377,14 @@ export interface HubRiskBlock {
   signals: Array<{ factor: string; count: number; points: number }>;
   previousScore: number | null;
   previousLevel: RiskLevel | null;
+  /**
+   * The canonical risk-v2 assessment (docs/RISK-METHODOLOGY.md §11) —
+   * status / classification / index / confidence for the frame ending
+   * at the reported month. null = could not be computed — never "no
+   * risk". Carried BESIDE the legacy level/score until risk-v2 is
+   * validated.
+   */
+  riskAssessment: RiskAssessmentSummary | null;
   source: 'risk_engine';
 }
 

@@ -45,6 +45,9 @@ import { findAncestorAtLevel } from '@/lib/organization/levels';
 import { roundTo2 } from '@/lib/kpi-framework/validation';
 import type { OrgNode } from '@/lib/organization';
 import { defaultPerformanceIntelligenceLoaders } from '@/lib/performance-intelligence';
+import { RISK_CONSUMER_AUTHORITY } from '@/lib/risk-assessment/methodology.v2';
+import type { RiskConsumerAuthority } from '@/lib/risk-assessment/consumer';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
 import { loadHrDeductionLookup } from '@/lib/hr-deductions/lookup';
 import type { HrDeductionLookup } from '@/lib/hr-deductions/lookup';
 import { createRequestScopedHubLoaders } from './scoped-loaders';
@@ -127,6 +130,8 @@ export interface GroupMemberSummary {
   closedDeals: number | null;
   riskScore: number | null;
   riskLevel: string | null;
+  /** The canonical risk-v2 assessment (null = unavailable — never "no risk"). */
+  riskAssessment: RiskAssessmentSummary | null;
   /** Members with data coverage (≥1 value-bearing dimension). */
   hasData: boolean;
 }
@@ -140,6 +145,64 @@ export interface GroupDimensionRollup {
   /** Mean headline value over members WITH a value (null when none). */
   averageValue: number | null;
   membersWithValue: number;
+}
+
+/** How the group's risk levels are distributed — over ONE engine, stated. */
+export interface GroupRiskDistribution {
+  /** level → member count (the report's long-standing `riskDistribution` shape). */
+  byLevel: Record<string, number>;
+  /** The engine whose levels `byLevel` holds (§11). */
+  basis: RiskConsumerAuthority;
+  /** risk-v2 only: members whose status is not ASSESSED — never read as "low". */
+  notAssessed: number;
+  /** Members with no result from `basis` (section withheld, or v2 unavailable). */
+  unavailable: number;
+}
+
+/**
+ * Distribute members' risk levels over the engine the risk rules read
+ * (resolveRiskRuleInput, §11). PURE.
+ *
+ *   risk-v1 (shipped): `byLevel` counts the legacy level of every member
+ *     that has one — exactly the previous distribution.
+ *   risk-v2: `byLevel` counts the canonical classification of ASSESSED
+ *     members only. A non-assessed status is counted in `notAssessed`
+ *     and a member whose v2 result is unavailable in `unavailable` —
+ *     never mixed into the same map under another engine's level.
+ */
+export function distributeRiskLevels(
+  members: ReadonlyArray<Pick<GroupMemberSummary, 'riskLevel' | 'riskAssessment'>>,
+  authority?: RiskConsumerAuthority,
+): GroupRiskDistribution {
+  const requested = authority ?? RISK_CONSUMER_AUTHORITY;
+  const byLevel: Record<string, number> = {};
+  let notAssessed = 0;
+  let unavailable = 0;
+  for (const member of members) {
+    const v1Level = (member.riskLevel as RiskAssessmentSummary['classification'] | null) ?? null;
+    if (requested === 'risk-v2') {
+      if (member.riskAssessment === null) {
+        unavailable += 1;
+        continue;
+      }
+      // ASSESSED always carries a classification by the engine's
+      // contract; the null check keeps the type honest without
+      // ever inventing a level.
+      const level = member.riskAssessment.classification;
+      if (level === null) {
+        notAssessed += 1;
+        continue;
+      }
+      byLevel[level] = (byLevel[level] ?? 0) + 1;
+      continue;
+    }
+    if (v1Level === null) {
+      unavailable += 1;
+      continue;
+    }
+    byLevel[v1Level] = (byLevel[v1Level] ?? 0) + 1;
+  }
+  return { byLevel, basis: requested, notAssessed, unavailable };
 }
 
 export interface GroupRepeatedProblem {
@@ -224,7 +287,14 @@ export interface PerformanceGroupReport {
   sharedStrengths: Array<{ key: string; memberCount: number }>;
   commonWeaknesses: Array<{ key: string; memberCount: number }>;
   repeatedProblems: GroupRepeatedProblem[];
+  /** level → member count, over the engine named by `riskDistributionBasis`. */
   riskDistribution: Record<string, number>;
+  /** Which engine the distribution's levels come from (docs/RISK-METHODOLOGY.md §11). */
+  riskDistributionBasis: RiskConsumerAuthority;
+  /** risk-v2 only: members whose assessment status is not ASSESSED (0 under risk-v1). */
+  riskNotAssessed: number;
+  /** Members with no risk result from that engine (section withheld / v2 unavailable). */
+  riskUnavailable: number;
   improving: GroupTrendEntry[];
   deteriorating: GroupTrendEntry[];
   attentionList: GroupAttentionEntry[];
@@ -524,6 +594,7 @@ export async function buildPerformanceGroupReport(
       closedDeals: dimensionValueOf(dataset, 'businessOutput'),
       riskScore: dataset.risk?.score ?? null,
       riskLevel: dataset.risk?.level ?? null,
+      riskAssessment: dataset.risk?.riskAssessment ?? null,
       hasData: valueBearingKeys.length > 0,
     };
   });
@@ -596,12 +667,9 @@ export async function buildPerformanceGroupReport(
     .map(([label, entry]) => ({ label, ...entry }))
     .sort((a, b) => b.memberCount - a.memberCount || b.occurrenceCount - a.occurrenceCount || a.label.localeCompare(b.label));
 
-  // ── Risk distribution (canonical engine levels, when available) ──
-  const riskDistribution: Record<string, number> = {};
-  for (const summary of summaries) {
-    if (summary.riskLevel === null) continue;
-    riskDistribution[summary.riskLevel] = (riskDistribution[summary.riskLevel] ?? 0) + 1;
-  }
+  // ── Risk distribution — over the engine the risk rules read ──
+  const riskDistributionInfo = distributeRiskLevels(summaries);
+  const riskDistribution = riskDistributionInfo.byLevel;
 
   // ── Trends (strongest change per member from the canonical §17 list) ──
   const improving: GroupTrendEntry[] = [];
@@ -700,6 +768,9 @@ export async function buildPerformanceGroupReport(
     commonWeaknesses: toCountedList(weaknessCounts),
     repeatedProblems,
     riskDistribution,
+    riskDistributionBasis: riskDistributionInfo.basis,
+    riskNotAssessed: riskDistributionInfo.notAssessed,
+    riskUnavailable: riskDistributionInfo.unavailable,
     improving,
     deteriorating,
     attentionList,

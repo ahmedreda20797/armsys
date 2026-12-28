@@ -16,6 +16,8 @@ import { isOpenComplaintStatus } from '@/lib/complaints/complaint-status';
 import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
 import { buildRiskFactors, type RiskSourceTables } from '@/lib/risk-intelligence/factors';
 import type { RiskLevel } from '@/lib/metrics';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
+import { rankOfClassification } from '@/lib/risk-assessment/matrix';
 import type {
   BucketKpiMonth,
   HistoryBucket,
@@ -292,6 +294,12 @@ export interface BucketRecords extends TimelineRecords {
   /** Risk tables FILTERED to this employee (month attribution inside). */
   riskTables: RiskSourceTables;
   identity: string;
+  /**
+   * risk-v2 frame assessments by frame-END month (§11) — the canonical
+   * series the buckets attach beside their legacy aggregates. A month
+   * absent from the map = unavailable (never "no risk").
+   */
+  riskFrameByMonth?: ReadonlyMap<string, RiskAssessmentSummary>;
 }
 
 export function buildBuckets(
@@ -440,6 +448,12 @@ export function buildBuckets(
       : 'partial';
 
     const lastRisk = monthRisks.length > 0 ? monthRisks[monthRisks.length - 1] : null;
+    // risk-v2 — the canonical assessment of the frame ending at the
+    // bucket's LAST month (buckets are ascending). Absent = unavailable.
+    const bucketEndMonth = months[months.length - 1] ?? null;
+    const frameAssessment = (bucketEndMonth
+      ? records.riskFrameByMonth?.get(bucketEndMonth) ?? null
+      : null) ?? null;
 
     return {
       key,
@@ -457,6 +471,7 @@ export function buildBuckets(
         maxScore: monthRisks.length > 0 ? Math.max(...monthRisks.map((r) => r.score)) : 0,
         finalLevel: lastRisk?.level ?? null,
         monitoringGapMonths: months.filter((m) => (fuByMonth.get(m)?.length ?? 0) === 0).length,
+        frameAssessment,
       },
       monitoring: {
         total: monitoringRecords.length,
@@ -559,4 +574,71 @@ function isoDayOf(date: Date): string {
 
 function round1(n: number): number {
   return Math.round(n * 10) / 10;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  risk-v2 frame-series facts (docs/RISK-METHODOLOGY.md §11)
+//
+//  The dataset-level view over the per-frame canonical series: latest
+//  and worst classification over ASSESSED frames, and the count of
+//  window months whose frame is not assessed. The matrix index is
+//  NEVER averaged — no aggregate number is produced from it. PURE.
+// ─────────────────────────────────────────────────────────────
+
+export interface RiskFrameFacts {
+  riskFrameSeries: Array<{
+    monthKey: string;
+    status: RiskAssessmentSummary['status'];
+    classification: RiskAssessmentSummary['classification'];
+    index: number | null;
+    confidence: RiskAssessmentSummary['confidence']['level'];
+    assessmentMode: RiskAssessmentSummary['assessmentMode'];
+  }>;
+  riskClassificationLatest: RiskAssessmentSummary['classification'];
+  riskClassificationWorst: RiskAssessmentSummary['classification'];
+  riskNotAssessedMonths: number;
+}
+
+/**
+ * Build the frame-series facts from the per-month frame assessments
+ * (ascending window months). Every month yields a point when its frame
+ * was assessed; months without an assessment are absent from the
+ * series and counted in riskNotAssessedMonths — never zero-filled.
+ */
+export function buildRiskFrameFacts(
+  windowMonths: readonly string[],
+  frameByMonth: ReadonlyMap<string, RiskAssessmentSummary>,
+): RiskFrameFacts {
+  const series = windowMonths
+    .map((monthKey) => {
+      const a = frameByMonth.get(monthKey);
+      return a
+        ? {
+            monthKey,
+            status: a.status,
+            classification: a.classification,
+            index: a.index,
+            confidence: a.confidence.level,
+            assessmentMode: a.assessmentMode,
+          }
+        : null;
+    })
+    .filter((p): p is NonNullable<typeof p> => !!p);
+
+  let latest: RiskAssessmentSummary['classification'] = null;
+  let worst: RiskAssessmentSummary['classification'] = null;
+  for (const point of series) {
+    if (point.status !== 'ASSESSED' || point.classification === null) continue;
+    latest = point.classification;
+    if (worst === null || rankOfClassification(point.classification) > rankOfClassification(worst)) {
+      worst = point.classification;
+    }
+  }
+
+  return {
+    riskFrameSeries: series,
+    riskClassificationLatest: latest,
+    riskClassificationWorst: worst,
+    riskNotAssessedMonths: windowMonths.length - series.filter((p) => p.status === 'ASSESSED').length,
+  };
 }

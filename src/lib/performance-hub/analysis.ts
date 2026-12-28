@@ -22,6 +22,8 @@ import type { EmployeePerformanceDataset } from '@/lib/performance-intelligence'
 import type { RiskResult } from '@/lib/metrics';
 import type { EmployeeHrMonthSummary } from '@/lib/employee-performance';
 import { riskSignalsOf } from './risk-block';
+import { resolveRiskRuleInput } from '@/lib/risk-assessment/consumer';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
 import type {
   HubChangeItem,
   HubCrossSignal,
@@ -120,8 +122,10 @@ function directionOf(delta: number | null): 'UP' | 'DOWN' | 'FLAT' {
 export interface HubAnalysisInput {
   current: EmployeePerformanceDataset;
   previous: EmployeePerformanceDataset | null;
-  /** Canonical risk results (null entry = restricted / unavailable). */
+  /** Legacy risk results (risk-v1 — null entry = restricted / unavailable). */
   risk: { current: RiskResult | null; previous: RiskResult | null };
+  /** The canonical risk-v2 assessment (null = unavailable — never "no risk"). */
+  riskAssessment?: RiskAssessmentSummary | null;
   /** HR summaries (null block = section restricted server-side). */
   hr: { current: EmployeeHrMonthSummary | null; previous: EmployeeHrMonthSummary | null } | null;
 }
@@ -995,9 +999,18 @@ function buildRecommendations(
     });
   }
   // Escalation: multiple dimensions deteriorating or high risk.
+  // The level the escalation reads comes from resolveRiskRuleInput —
+  // the ONE place that decides which engine a consumer's rules read
+  // (§11). Under the shipped risk-v1 authority this is the legacy
+  // level, unchanged; under risk-v2 it is the canonical classification,
+  // only when the assessment is ASSESSED (a non-assessed status never
+  // escalates).
   const decliningCount = [...dims.values()].filter((d) => d.status === 'DECLINING').length;
-  const riskLevel = risk.current?.level ?? null;
-  if (decliningCount >= DECLINING_FOR_PIR || riskLevel === 'high' || riskLevel === 'critical') {
+  const riskRule = resolveRiskRuleInput({
+    v1Level: risk.current?.level ?? null,
+    v2: input.riskAssessment ?? null,
+  });
+  if (decliningCount >= DECLINING_FOR_PIR || riskRule.level === 'high' || riskRule.level === 'critical') {
     out.push({
       key: 'rec.performanceReview',
       rationale: [{

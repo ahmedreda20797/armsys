@@ -509,10 +509,10 @@ export function formatScore(score: number): string {
   return `${Math.round(score)}`;
 }
 
-/** Get signal icon based on probability. */
-export function getSignalIcon(probability: number): FC<{ className?: string }> {
-  if (probability >= 75) return SignalHigh;
-  if (probability >= 50) return SignalMedium;
+/** Get signal icon based on signal strength (docs/RISK-METHODOLOGY.md §11). */
+export function getSignalIcon(signalStrength: number): FC<{ className?: string }> {
+  if (signalStrength >= 75) return SignalHigh;
+  if (signalStrength >= 50) return SignalMedium;
   return SignalLow;
 }
 
@@ -1030,18 +1030,19 @@ export const ModuleBadgeList = memo(function ModuleBadgeList({
 
 /* ────────────────────────────────────────────────────────────────
    SignalIndicator
-   Small signal bars icon for predictive alerts — shows probability
-   level visually (1-3 bars).
+   Small signal bars icon for predictive alerts — shows the signal
+   strength visually (1-3 bars). It is NOT a probability
+   (docs/RISK-METHODOLOGY.md §11).
    ──────────────────────────────────────────────────────────────── */
 
 export const SignalIndicator = memo(function SignalIndicator({
-  probability,
+  signalStrength,
   className,
 }: {
-  probability: number;
+  signalStrength: number;
   className?: string;
 }) {
-  const bars = probability >= 75 ? 3 : probability >= 50 ? 2 : 1;
+  const bars = signalStrength >= 75 ? 3 : signalStrength >= 50 ? 2 : 1;
   const colorClass =
     bars === 3 ? 'text-red-400' :
     bars === 2 ? 'text-amber-400' :

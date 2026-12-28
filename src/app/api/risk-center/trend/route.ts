@@ -14,6 +14,22 @@ import {
 } from '@/lib/scope/server';
 import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
 import { buildRiskTrend, trendMonthKeys, type RiskTrendSeries } from '@/lib/risk-intelligence/trend';
+// ── risk-v2 (docs/RISK-METHODOLOGY.md) — per-FRAME canonical series
+//    alongside the v1 per-month factor trend until validated. A v2
+//    engine failure degrades to an explicit `available:false`
+//    envelope; the v1 `trend` field below is unchanged. ──
+import { assessScopeTrend } from '@/lib/risk-assessment/data/assess-scope';
+import {
+  resolveFrameEndMonth,
+  v2TrendComparisons,
+  v2TrendEmployeePoint,
+  v2TrendPopulationPoint,
+  v2TrendUnavailable,
+  v2Envelope,
+  type V2TrendAssessment,
+} from '@/lib/risk-assessment/data/dto';
+import { viewerSourceVisibility } from '@/lib/risk-assessment/data/viewer';
+import { frameFor } from '@/lib/risk-assessment/frame';
 
 /**
  * GET /api/risk-center/trend — Phase 3 §6.3 historical risk trend.
@@ -23,6 +39,14 @@ import { buildRiskTrend, trendMonthKeys, type RiskTrendSeries } from '@/lib/risk
  * with mandatory monitoring-coverage disclosure per month, so a risk
  * decrease caused by reduced monitoring is never presented as an
  * improvement. Read-only: nothing is stored or overwritten.
+ *
+ * risk-v2 (docs/RISK-METHODOLOGY.md §6.1/§6.10) rides in
+ * `riskAssessment`: month-by-month FRAME assessments — each point is
+ * the canonical assessment of the 3-month frame ENDING at that month,
+ * computed through the same engine pass as the list and the trace —
+ * with classification counts (never an average of an ordinal index)
+ * and frame-to-frame comparisons that refuse to fabricate a direction
+ * when a frame is not comparable.
  *
  * Query:
  *   months=3..24 (default 12) — window ending at the current month.
@@ -135,12 +159,75 @@ export async function GET(request: NextRequest) {
       { months: trendMonthKeys(months, now), now, scopedEmployees: scopedCount },
     );
 
+    // ═══════════════════════════════════════════════════
+    //  risk-v2 — per-FRAME canonical series (§6.1, §6.10).
+    //  Every point is the assessment of the 3-month frame ENDING at
+    //  that month, through the same engine pass as the list and the
+    //  trace. Population points are COUNTS per classification — an
+    //  ordinal index is never averaged. Frame-to-frame comparisons
+    //  are reported per employee only and refuse to fabricate a
+    //  direction when a frame is not comparable.
+    // ═══════════════════════════════════════════════════
+    const riskAssessment: V2TrendAssessment = await (async (): Promise<V2TrendAssessment> => {
+      const { visibility, kpiVisible, restrictedSources } = viewerSourceVisibility(auth.permissions);
+      const v2Context = { now, restrictedSources };
+      const { invalid } = resolveFrameEndMonth(trendMonthKeys(months, now)[0], now);
+      if (invalid) return v2TrendUnavailable(v2Context, 'INVALID_MONTH');
+      try {
+        const trendResult = await assessScopeTrend({
+          endMonths: trendMonthKeys(months, now),
+          now,
+          onlyEmployeeIds: employeeId ? [employeeId] : undefined,
+          recordScope: scopeCtx.isUnrestricted ? undefined : new Set(scopedEmployees.map((e: { id: string }) => e.id)),
+        });
+        const projection = { visibility, kpiVisible };
+
+        let series: NonNullable<V2TrendAssessment['series']> = [];
+        let comparisons: V2TrendAssessment['comparisons'] = null;
+        if (employeeId) {
+          const employeeSeries: Array<{ monthKey: string; result: NonNullable<ReturnType<typeof trendResult.assessmentFor>> }> = [];
+          for (const frame of trendResult.frames) {
+            const result = trendResult.assessmentFor(frame.monthKey, employeeId);
+            if (result) {
+              employeeSeries.push({ monthKey: frame.monthKey, result });
+              series.push(v2TrendEmployeePoint(frame.monthKey, result, projection, now));
+            }
+          }
+          comparisons = v2TrendComparisons(employeeSeries);
+        } else {
+          for (const frame of trendResult.frames) {
+            series.push(v2TrendPopulationPoint(frame.monthKey, [...frame.assessments.values()], projection, now));
+          }
+          // No aggregate comparison: a direction between two count
+          // snapshots is not defined by the methodology (§6.10).
+        }
+
+        return {
+          ...v2Envelope(v2Context, {
+            assessmentMode: trendResult.frames[trendResult.frames.length - 1]?.assessmentMode ?? null,
+            frame: frameFor(trendResult.endMonths[trendResult.endMonths.length - 1] ?? ''),
+            sourcesStatus: trendResult.sourcesStatus,
+          }),
+          mode: employeeId ? 'employee' : 'organization',
+          employeeId: employeeId ?? null,
+          months: trendResult.endMonths,
+          series,
+          comparisons,
+        };
+      } catch (error) {
+        console.error('[GET /api/risk-center/trend] risk-v2 assessment failed (v1 fields unaffected):', error);
+        return v2TrendUnavailable(v2Context, 'ENGINE_UNAVAILABLE');
+      }
+    })();
+
     return NextResponse.json({
       trend,
       mode: employeeId ? 'employee' : 'organization',
       employeeId: employeeId ?? null,
       employeeName,
       generatedAt: now.toISOString(),
+      // ── risk-v2 (parallel until validated — compat plan §11) ──
+      riskAssessment,
     });
   } catch (error) {
     console.error('[GET /api/risk-center/trend] Error:', error);

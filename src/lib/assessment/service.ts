@@ -16,6 +16,13 @@ import { pushHistory, stripUndefined } from '@/lib/standards/service';
 import { isEvidenceValidForCompliance } from '@/lib/standards/service';
 import { createSmartNotification } from '@/lib/rules-engine';
 import { buildRiskFactors, type IdentityKeyOf } from '@/lib/risk-intelligence/factors';
+import type { RiskConsumerAuthority } from '@/lib/risk-assessment/consumer';
+import { loadConsumerRiskAssessments } from '@/lib/risk-assessment/data/consumer';
+import { monthKeyOfDate } from '@/lib/risk-assessment/frame';
+import { CONFIG_FINGERPRINT, RISK_CONSUMER_AUTHORITY, RISK_METHODOLOGY_VERSION } from '@/lib/risk-assessment/methodology.v2';
+import type {
+  AssessmentFrame, AssessmentMode, AssessmentStatus, RiskClassification,
+} from '@/lib/risk-assessment/types';
 import {
   answerUnlocksCriterion, detectEvidenceGaps, detectGaps, followUpGaps, selectQuestionsForWave,
   validateAnswer, voidedGapKindsOnAnswer,
@@ -30,7 +37,7 @@ import { normalizeAssessmentPeriod, type AssessmentPeriod } from './period';
 import { ensureAssessmentFrameworksSeed, FRAMEWORK_TABLE, getFramework } from './frameworks';
 import {
   recomputeAssessment, findingSignature, bandFromComplianceRows, bandFromRiskLevels,
-  bandFromKpiRatio,
+  bandFromKpiRatio, resolveRiskLinkLevels,
 } from './scoring';
 import {
   AssessmentRuleError, detectRecurrence, flagActionsQuestionable,
@@ -892,6 +899,110 @@ export async function canonicalRiskLevelsForScope(
   return levels;
 }
 
+/** Canonical risk-v2 frame result for a scope — see canonicalRiskClassificationsForScope. */
+export interface CanonicalRiskClassifications {
+  /** false → the canonical engine did not run; `levels` is empty. */
+  available: boolean;
+  /** ASSESSED people only — one classification per PERSON (duplicate records collapse). */
+  levels: RiskClassification[];
+  /** Employee records in scope. */
+  employees: number;
+  methodologyVersion: string;
+  configFingerprint: string;
+  frame: AssessmentFrame | null;
+  assessmentMode: AssessmentMode | null;
+  /** People per canonical status (assessee + non-assessed). */
+  byStatus: Partial<Record<AssessmentStatus, number>>;
+  /** Employee record id → its canonical status (every record of a person maps alike). */
+  statusByEmployeeId: Map<string, AssessmentStatus>;
+}
+
+/**
+ * Canonical risk-v2 classifications for the scope's employees
+ * (docs/RISK-METHODOLOGY.md §11): the frame ending at `now`'s month,
+ * ASSESSED people only — a non-assessed person has no classification
+ * and is never read as "low". The SUBJECT's own employees bound the
+ * evidence (the result belongs to the assessed subject, not to the
+ * viewer), and the canonical pass never throws.
+ */
+export async function canonicalRiskClassificationsForScope(
+  employeeIds: string[],
+  now: Date = new Date(),
+): Promise<CanonicalRiskClassifications> {
+  const loaded = await loadConsumerRiskAssessments({
+    endMonth: monthKeyOfDate(now),
+    now,
+    employeeIds,
+    scope: { employeeRecordIds: new Set(employeeIds) },
+    logTag: 'corporate-assessment risk_link',
+  });
+  const levels: RiskClassification[] = [];
+  const byStatus: Partial<Record<AssessmentStatus, number>> = {};
+  const statusByEmployeeId = new Map<string, AssessmentStatus>();
+  const counted = new Set<unknown>();
+  for (const employeeId of employeeIds) {
+    const summary = loaded.byEmployeeId.get(employeeId);
+    if (!summary) continue;
+    statusByEmployeeId.set(employeeId, summary.status);
+    if (counted.has(summary)) continue; // one unit per person
+    counted.add(summary);
+    byStatus[summary.status] = (byStatus[summary.status] ?? 0) + 1;
+    if (summary.status === 'ASSESSED' && summary.classification) levels.push(summary.classification);
+  }
+  return {
+    available: loaded.available,
+    levels,
+    employees: employeeIds.length,
+    methodologyVersion: RISK_METHODOLOGY_VERSION,
+    configFingerprint: CONFIG_FINGERPRINT,
+    frame: loaded.frame,
+    assessmentMode: loaded.assessmentMode,
+    byStatus,
+    statusByEmployeeId,
+  };
+}
+
+/** The employee's current risk level for the data-collection probe — see currentRiskLevelForEmployee. */
+export interface CurrentRiskLevel {
+  basis: RiskConsumerAuthority;
+  fellBack: boolean;
+  /** null = no assessed classification (a non-assessed result, or no legacy result). */
+  level: RiskClassification | null;
+  /** The canonical status behind a non-assessed level (null under risk-v1 / when unavailable). */
+  status: AssessmentStatus | null;
+}
+
+/**
+ * The employee's CURRENT risk level, read through the consumer
+ * authority: risk-v1 → the legacy level; risk-v2 → the canonical
+ * classification of an ASSESSED result only, otherwise null with the
+ * status (never read as "low"). Never throws.
+ */
+export async function currentRiskLevelForEmployee(
+  employeeId: string,
+  now: Date = new Date(),
+): Promise<CurrentRiskLevel> {
+  const [legacyLevels, canonical] = await Promise.all([
+    canonicalRiskLevelsForScope([employeeId]),
+    RISK_CONSUMER_AUTHORITY === 'risk-v2'
+      ? canonicalRiskClassificationsForScope([employeeId], now)
+      : Promise.resolve(null),
+  ]);
+  const resolved = resolveRiskLinkLevels({
+    v1Levels: legacyLevels,
+    v2: canonical && { available: canonical.available, levels: canonical.levels, employees: canonical.employees },
+  });
+  if (resolved.basis === 'risk-v2' && canonical) {
+    return {
+      basis: 'risk-v2',
+      fellBack: false,
+      level: resolved.levels[0] ?? null,
+      status: canonical.statusByEmployeeId.get(employeeId) ?? null,
+    };
+  }
+  return { basis: resolved.basis, fellBack: resolved.fellBack, level: resolved.levels[0] ?? null, status: null };
+}
+
 // ── Canonical-engine criterion evaluation (compliance/risk links) ──
 
 /** Deterministic auto-evaluation of a criterion from canonical engine
@@ -987,9 +1098,41 @@ export async function autoEvaluateCriterion(args: {
         ? await unitEmployeeIds(assessment.scope.refId)
         : (await getAll<{ id: string }>('employees')).map((e) => e.id);
     const levels = await canonicalRiskLevelsForScope(employeeIds);
-    band = bandFromRiskLevels(levels);
-    sourceRefs.riskEngine = 'risk-intelligence/buildRiskFactors';
-    sourceRefs.scopedEmployees = String(employeeIds.length);
+    // Which engine's levels feed the band is the consumer authority's
+    // call (docs/RISK-METHODOLOGY.md §11). The shipped risk-v1 keeps
+    // today's refs byte-for-byte; risk-v2 reads ASSESSED employees
+    // only and reports the rest. The canonical pass runs only when
+    // its result can be used.
+    const authority = RISK_CONSUMER_AUTHORITY;
+    const canonical = authority === 'risk-v2'
+      ? await canonicalRiskClassificationsForScope(employeeIds, new Date(args.now))
+      : null;
+    const riskLevels = resolveRiskLinkLevels({
+      v1Levels: levels,
+      v2: canonical && { available: canonical.available, levels: canonical.levels, employees: canonical.employees },
+      authority,
+    });
+    band = bandFromRiskLevels(riskLevels.levels);
+    if (riskLevels.basis === 'risk-v2' && canonical) {
+      sourceRefs.riskEngine = `risk-assessment/assessEmployeeScope (${canonical.methodologyVersion})`;
+      sourceRefs.scopedEmployees = String(employeeIds.length);
+      sourceRefs.riskMethodologyVersion = canonical.methodologyVersion;
+      sourceRefs.riskConfigFingerprint = canonical.configFingerprint;
+      if (canonical.frame) sourceRefs.riskFrame = `${canonical.frame.from}..${canonical.frame.to}`;
+      if (canonical.assessmentMode) sourceRefs.riskAssessmentMode = canonical.assessmentMode;
+      sourceRefs.riskAssessed = String(canonical.levels.length);
+      sourceRefs.riskNotAssessed = String(riskLevels.notAssessed);
+      trailNote = canonical.levels.length === 0
+        ? 'لا يوجد موظف مقيَّم ضمن النطاق في الإطار — لا يُقرّ بصفر'
+        : `نطاق الخطر من تصنيف ${canonical.levels.length} موظفاً مقيَّماً (${riskLevels.notAssessed} بدون تقييم) — التقييم المنهجي risk-v2`;
+    } else {
+      sourceRefs.riskEngine = 'risk-intelligence/buildRiskFactors';
+      sourceRefs.scopedEmployees = String(employeeIds.length);
+      if (riskLevels.fellBack) {
+        sourceRefs.riskFallback = 'risk-v2 unavailable — legacy levels read';
+        trailNote = 'التقييم المنهجي risk-v2 غير متاح — قُرئت مستويات الخطر القديمة';
+      }
+    }
   } else if (measurement === 'clarification') {
     const questions = (await loadQuestions(args.assessmentId))
       .filter((q) => q.criterionId === row.criterionId && (q.status === 'ANSWERED' || q.status === 'CONFIRMED'));

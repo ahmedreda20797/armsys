@@ -696,6 +696,8 @@ export function useDashboardUsers(variant: 'basic' | 'full' = 'full', enabled = 
 interface FollowUpsListPayload {
   data?: any[];
   employeeRiskScores?: Record<string, number>;
+  /** risk-v2 (docs/RISK-METHODOLOGY.md §11) — rides beside the legacy scores. */
+  riskAssessment?: unknown;
   meta?: any;
 }
 function selectFollowUpsList(payload: FollowUpsListPayload | any[]) {
@@ -703,6 +705,7 @@ function selectFollowUpsList(payload: FollowUpsListPayload | any[]) {
   return {
     followUps: Array.isArray(items) ? items : [],
     employeeRiskScores: (Array.isArray(payload) ? {} : payload?.employeeRiskScores) || {},
+    riskAssessment: (!Array.isArray(payload) && payload?.riskAssessment) || null,
     meta: (!Array.isArray(payload) && payload?.meta) || undefined,
   };
 }

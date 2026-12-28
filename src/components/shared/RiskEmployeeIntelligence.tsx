@@ -26,6 +26,7 @@ import {
   riskEmployeeToPrintModel,
   type RiskEmployeePrintSource,
 } from './risk-employee-print';
+import { V2TraceEvidenceSection } from './RiskAssessmentV2';
 
 /** Band color for a canonical score (same bands the page uses). */
 function scoreColor(score: number): string {
@@ -231,6 +232,13 @@ export function RiskEmployeeIntelligence({
         {traceOpen && trace && (
           <div className="space-y-2">
             <p className="text-[10px] text-slate-500">{trace.basisLabel}</p>
+
+            {/* risk-v2 — the canonical evidence breakdown (§9): incidents
+                behind the score, recurrence context, unresolved and
+                excluded records with reasons. Everything the viewer may
+                not see is already omitted server-side. */}
+            {trace.riskAssessment?.available && <V2TraceEvidenceSection v2={trace.riskAssessment} />}
+
             {trace.risk?.breakdown
               ? TRACE_FACTOR_ORDER.filter((k) => (trace.risk.breakdown[k]?.count ?? 0) > 0).map((k) => {
                   const entry = trace.risk.breakdown[k];

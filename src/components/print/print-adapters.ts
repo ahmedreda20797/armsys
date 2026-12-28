@@ -75,6 +75,21 @@ const UNIT_TYPE_LABELS: Record<string, [string, string]> = {
   company: ['شركة', 'Company'],
 };
 
+// ── risk-v2 (docs/RISK-METHODOLOGY.md §11) — the canonical assessment's
+//    SYSTEM vocabulary for print: classification, status, and مؤشر الخطر
+//    (a matrix position — never a probability). A non-assessed status is a
+//    real status with its own label; it is never printed as a level.
+const V2_CLASSIFICATION: Record<string, [string, string]> = {
+  low: ['منخفض', 'Low'], medium: ['متوسط', 'Medium'], high: ['مرتفع', 'High'], critical: ['حرج', 'Critical'],
+};
+const V2_STATUS: Record<string, [string, string]> = {
+  ASSESSED: ['تم التقييم', 'Assessed'],
+  NO_IDENTIFIED_RISK: ['لا خطر مُحدد', 'No identified risk'],
+  PENDING_VERIFICATION: ['بانتظار التحقق', 'Pending verification'],
+  INSUFFICIENT_DATA: ['بيانات غير كافية', 'Insufficient data'],
+};
+const riskV2Label = (map: Record<string, [string, string]>, code: string): string => uiMap(map, code);
+
 // ─────────────────────────────────────────────────────────────
 //  1) ملخص الجودة — KpiManagementSummary
 // ─────────────────────────────────────────────────────────────
@@ -1089,6 +1104,12 @@ interface HrDecisionEmployeeReportLike {
     kpiScore?: number | null;
     trendDirection?: string | null;
     riskLevel?: string | null;
+    /** risk-v2 (docs/RISK-METHODOLOGY.md §11) — rides beside the legacy level. */
+    riskAssessment?: {
+      status?: string | null;
+      classification?: string | null;
+      index?: number | null;
+    } | null;
   };
   scorecard?: Array<{
     labelAr?: string | null;
@@ -1205,6 +1226,26 @@ export function hrDecisionEmployeeToPrintModel(report: HrDecisionEmployeeReportL
       // §PRESENTATION-BOUNDARY — the risk-level key renders as its
       // localized business label, never raw.
       { label: 'مستوى المخاطر', value: x.riskLevel ? presentStatus(x.riskLevel, displayLocale() === 'en' ? 'en' : 'ar') : '—' },
+      // risk-v2 (docs/RISK-METHODOLOGY.md §11) — the canonical assessment
+      // beside the legacy level: مؤشر الخطر (a matrix position — never a
+      // probability), تصنيف الخطر, حالة التقييم. A non-assessed result
+      // names its status; its index is "—" (never zero).
+      ...(x.riskAssessment ? [
+        {
+          label: ui('حالة التقييم', 'Assessment status'),
+          value: x.riskAssessment.status ? riskV2Label(V2_STATUS, x.riskAssessment.status) : '—',
+        },
+        {
+          label: ui('تصنيف الخطر', 'Risk classification'),
+          value: x.riskAssessment.classification ? riskV2Label(V2_CLASSIFICATION, x.riskAssessment.classification) : '—',
+        },
+        {
+          label: ui('مؤشر الخطر', 'Risk index'),
+          value: x.riskAssessment.index === null || x.riskAssessment.index === undefined
+            ? '—'
+            : String(x.riskAssessment.index),
+        },
+      ] : []),
     ],
     sections,
     footerNote: `${report.action?.actionAr ?? '—'} — ${report.action?.rationaleAr ?? ''} · ${report.action?.disclaimerAr ?? hrDecisionDisclaimer()}`,

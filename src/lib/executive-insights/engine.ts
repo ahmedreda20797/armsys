@@ -20,11 +20,17 @@
 import { isActiveFollowUp, isOverdueFollowUp } from '@/lib/metrics/followUpMetrics';
 import { isOverdueCAPA, isTerminalCAPA } from '@/lib/metrics/capaMetrics';
 import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
+import { RISK_CONSUMER_AUTHORITY, RISK_METHODOLOGY_VERSION, CONFIG_FINGERPRINT } from '@/lib/risk-assessment/methodology.v2';
+import type { RiskConsumerAuthority } from '@/lib/risk-assessment/consumer';
+import type { AssessEmployeeResult } from '@/lib/risk-assessment/assessment';
+import type { AssessmentMode } from '@/lib/risk-assessment/types';
 
 export type InsightLevel = 'info' | 'attention' | 'urgent';
 
 export type InsightKind =
   | 'RISK_TREND_WORSENING'
+  /** risk-v2 authority only (§11): ≥ 1 employee classified Critical. */
+  | 'RISK_CRITICAL_PRESENT'
   | 'RISK_MONITORING_GAP'
   | 'KPI_NOTABLE_DROP'
   | 'KPI_NOTABLE_RISE'
@@ -93,6 +99,123 @@ function departmentOf(record: Record<string, any>, fallback: string): string {
 }
 
 // ─────────────────────────────────────────────────────────────
+//  Risk rule — risk-v1 / risk-v2 (docs/RISK-METHODOLOGY.md §11)
+//
+//  The shipped authority decides which rule the risk insight reads.
+//  risk-v1 keeps today's behaviour (a rising org AVERAGE, urgent when
+//  it enters the high band). risk-v2 is COUNT-based and never applies
+//  a threshold to an average of the matrix index:
+//    • urgent    — ≥ 1 employee classified CRITICAL in the latest frame;
+//    • attention — the High + Critical headcount rose against the frame
+//                  immediately before it (both frames carry ≥ 1 assessed
+//                  employee; otherwise there is nothing to compare).
+//  A non-assessed employee is counted separately and never escalates.
+// ─────────────────────────────────────────────────────────────
+
+/** risk-v2 — one frame's population classification COUNTS (never an average). */
+export interface RiskHeadcountFrame {
+  /** Frame END month key (YYYY-MM). */
+  monthKey: string;
+  methodologyVersion: string;
+  configFingerprint: string;
+  assessmentMode: string;
+  /** false → the engine did not run for this frame; the counts are not usable. */
+  available: boolean;
+  /** People in scope the frame covers. */
+  employees: number;
+  /** ASSESSED people only — a non-assessed person has no classification. */
+  byClassification: { low: number; medium: number; high: number; critical: number };
+  /** People with an engine result but no assessment (insufficient data / pending verification / no identified risk). */
+  notAssessed: number;
+  /** Employee record ids behind the two headline counts (traceability, bounded upstream). */
+  flaggedEmployeeIds: { critical: string[]; high: string[] };
+}
+
+export type RiskHeadcountRule =
+  /** The rule reads the legacy org average — today's behaviour. */
+  | { basis: 'risk-v1'; fellBack: false }
+  /** risk-v2 is the authority but the canonical engine produced no usable frame → the legacy rule, DISCLOSED. */
+  | { basis: 'risk-v1'; fellBack: true }
+  | {
+      basis: 'risk-v2';
+      fellBack: false;
+      latest: RiskHeadcountFrame;
+      previous: RiskHeadcountFrame | null;
+      criticalPresent: boolean;
+      highCriticalRose: boolean;
+    };
+
+const assessedOf = (f: RiskHeadcountFrame): number =>
+  f.byClassification.low + f.byClassification.medium + f.byClassification.high + f.byClassification.critical;
+const highCriticalOf = (f: RiskHeadcountFrame): number => f.byClassification.high + f.byClassification.critical;
+
+/**
+ * The population counts of ONE canonical frame (data/assess-scope
+ * output) — one unit per PERSON (identity), never per duplicate
+ * record. Pure.
+ */
+export function riskHeadcountFrame(
+  frame: { monthKey: string; assessmentMode: AssessmentMode; assessments: ReadonlyMap<string, AssessEmployeeResult> },
+  primariesByIdentity: ReadonlyMap<string, { id: string }>,
+  /** People in scope the frame covers (defaults to those with an engine result). */
+  employees: number = frame.assessments.size,
+): RiskHeadcountFrame {
+  const result: RiskHeadcountFrame = {
+    monthKey: frame.monthKey,
+    methodologyVersion: RISK_METHODOLOGY_VERSION,
+    configFingerprint: CONFIG_FINGERPRINT,
+    assessmentMode: frame.assessmentMode,
+    available: true,
+    employees: Math.max(employees, frame.assessments.size),
+    byClassification: { low: 0, medium: 0, high: 0, critical: 0 },
+    notAssessed: 0,
+    flaggedEmployeeIds: { critical: [], high: [] },
+  };
+  for (const [identityKey, employee] of frame.assessments) {
+    const { status, classification } = employee.assessment;
+    if (status !== 'ASSESSED' || classification === null) {
+      result.notAssessed += 1;
+      continue;
+    }
+    result.byClassification[classification] += 1;
+    if (classification === 'critical' || classification === 'high') {
+      const recordId = primariesByIdentity.get(identityKey)?.id;
+      if (recordId) result.flaggedEmployeeIds[classification].push(recordId);
+    }
+  }
+  return result;
+}
+
+/** Which risk rule runs, and what the count-based rule found. Pure. */
+export function resolveRiskHeadcountRule(input: {
+  v2: ReadonlyArray<RiskHeadcountFrame> | null | undefined;
+  authority?: RiskConsumerAuthority;
+}): RiskHeadcountRule {
+  const authority = input.authority ?? RISK_CONSUMER_AUTHORITY;
+  if (authority === 'risk-v1') return { basis: 'risk-v1', fellBack: false };
+  const frames = [...(input.v2 ?? [])]
+    .filter((f) => f.available)
+    .sort((a, b) => (a.monthKey < b.monthKey ? -1 : a.monthKey > b.monthKey ? 1 : 0));
+  const latest = frames[frames.length - 1];
+  // The canonical engine produced nothing usable: the legacy rule runs
+  // and the fallback is disclosed — never a silent switch of basis.
+  if (!latest) return { basis: 'risk-v1', fellBack: true };
+  const previous = frames.length >= 2 ? frames[frames.length - 2] : null;
+  return {
+    basis: 'risk-v2',
+    fellBack: false,
+    latest,
+    previous,
+    criticalPresent: latest.byClassification.critical > 0,
+    highCriticalRose:
+      previous !== null &&
+      assessedOf(previous) > 0 &&
+      assessedOf(latest) > 0 &&
+      highCriticalOf(latest) > highCriticalOf(previous),
+  };
+}
+
+// ─────────────────────────────────────────────────────────────
 //  Input — scope-filtered records + precomputed canonical series
 // ─────────────────────────────────────────────────────────────
 
@@ -112,6 +235,11 @@ export interface InsightsInput {
    *  categories present their configured label in management-facing
    *  insight text. Unknown keys fall back to the stored value. */
   followUpTypeLabels?: Readonly<Record<string, string>>;
+  /** risk-v2 (§11): per-frame population counts (any order — read by
+   *  monthKey). Absent/null = the canonical engine is unavailable. */
+  riskFrames?: ReadonlyArray<RiskHeadcountFrame> | null;
+  /** Which engine the risk rule reads (defaults to the shipped authority). */
+  riskAuthority?: RiskConsumerAuthority;
   now: Date;
 }
 
@@ -120,34 +248,91 @@ export function buildExecutiveInsights(input: InsightsInput): ExecutiveInsight[]
   const t = INSIGHT_THRESHOLDS;
   const push = (i: ExecutiveInsight) => insights.push(i);
 
-  // ── 1) Risk trend worsening (org average over scored months) ──
-  const scored = input.riskTrend.filter((m) => m.averageScore !== null);
-  if (scored.length >= 2) {
-    const a = scored[scored.length - 2];
-    const b = scored[scored.length - 1];
-    const delta = Math.round(((b.averageScore ?? 0) - (a.averageScore ?? 0)) * 10) / 10;
-    if (delta > 0) {
+  // ── 1) Risk rule — the authority decides (see resolveRiskHeadcountRule) ──
+  const riskRule = resolveRiskHeadcountRule({ v2: input.riskFrames, authority: input.riskAuthority });
+
+  if (riskRule.basis === 'risk-v2') {
+    // ── 1a) risk-v2 — COUNT-based (never a threshold on an average) ──
+    const { latest, previous } = riskRule;
+    const assessed = assessedOf(latest);
+    const v2Limitations = [
+      `التقييم المنهجي risk-v2 للإطار ثلاثي الأشهر المنتهي في ${latest.monthKey}: ${assessed} موظفاً مقيَّماً من أصل ${latest.employees} ضمن نطاق صلاحياتك.`,
+      ...(assessed < latest.employees
+        ? [`${latest.employees - assessed} موظفاً بدون تقييم مقيَّم (بيانات غير كافية / بانتظار التحقق / بدون نتيجة) — لا يدخلون في أي تصنيف.`]
+        : []),
+      'التصنيف موضع في مصفوفة الأثر × الاحتمالية وليس احتمالاً رقمياً؛ لا يُحتسب أي متوسط للمؤشر.',
+    ];
+    if (riskRule.criticalPresent) {
+      const critical = latest.byClassification.critical;
       push({
-        kind: 'RISK_TREND_WORSENING',
-        level: (b.averageScore ?? 0) >= t.riskHighBand ? 'urgent' : 'attention',
-        title: `ارتفاع متوسط درجات الخطر التنظيمية بمقدار ${delta} نقطة`,
-        what: `متوسط درجات الخطر الشهرية ارتفع من ${a.averageScore} في ${a.monthKey} إلى ${b.averageScore} في ${b.monthKey} (حساب قانوني شهر-مُنسب عبر محرك المخاطر القانوني).`,
+        kind: 'RISK_CRITICAL_PRESENT',
+        level: 'urgent',
+        title: `تصنيف خطر «حرج» لـ ${critical} من الموظفين (إطار ${latest.monthKey})`,
+        what: `التقييم المنهجي risk-v2 صنّف ${critical} موظفاً كـ«حرج» من أصل ${assessed} موظفاً مقيَّماً في الإطار المنتهي في ${latest.monthKey}. القاعدة عددية: وجود أي موظف «حرج» يستوجب انتباهاً عاجلاً.`,
         period: input.periodLabel,
         population: 'الموظفون ضمن نطاق صلاحياتك',
         evidence: {
-          recordCount: b.sourceCounts.followUps + (input.riskTrend[input.riskTrend.length - 1]?.sourceCounts.followUps ?? 0),
+          recordCount: critical,
           recordIds: [],
-          employeeIds: [],
+          employeeIds: latest.flaggedEmployeeIds.critical.slice(0, t.maxEvidenceIds),
           departments: [],
         },
-        whyItMatters: 'ارتفاع متوسط الخطر يعني تزايد العوامل المسجلة (متابعات/خصومات/شكاوى/كابا) — يحتاج توجيهاً إدارياً قبل تحوله لحالات حرجة.',
-        limitations: [
-          'المقارنة بين شهرين مسجلين فقط — الأشهر الأخرى قد تكون بدون بيانات.',
-          'الأرقام تعتمد على التغطية الرصدية: شهر بمتابعات أقل قد يبدو أفضل زوراً.',
-        ],
+        whyItMatters: 'التصنيف «حرج» يعني عوامل مؤثرة مؤكدة منسوبة للموظف داخل الإطار — يحتاج مراجعة أدلة قبل أي إجراء، وليس قراراً آلياً.',
+        limitations: v2Limitations,
+        suggestedAttention: 'فتح مركز المخاطر ومراجعة أدلة كل موظف «حرج» (السجلات المحتسبة والمستبعدة) قبل أي إجراء إدارياً.',
+      });
+    }
+    if (riskRule.highCriticalRose && previous) {
+      const before = highCriticalOf(previous);
+      const after = highCriticalOf(latest);
+      push({
+        kind: 'RISK_TREND_WORSENING',
+        level: 'attention',
+        title: `ارتفاع عدد الموظفين بتصنيف «مرتفع» أو «حرج» من ${before} إلى ${after}`,
+        what: `عدد الموظفين المصنّفين «مرتفعاً» أو «حرجاً» (مقيَّمين فقط) ارتفع من ${before} في الإطار المنتهي في ${previous.monthKey} إلى ${after} في الإطار المنتهي في ${latest.monthKey} (تقييم منهجي risk-v2).`,
+        period: input.periodLabel,
+        population: 'الموظفون ضمن نطاق صلاحياتك',
+        evidence: {
+          recordCount: after,
+          recordIds: [],
+          employeeIds: [...latest.flaggedEmployeeIds.critical, ...latest.flaggedEmployeeIds.high].slice(0, t.maxEvidenceIds),
+          departments: [],
+        },
+        whyItMatters: 'اتساع دائرة الموظفين ذوي التصنيف المرتفع يعني تزايد العوامل المؤكدة المنسوبة — يحتاج توجيهاً إدارياً قبل تحوله لحالات حرجة.',
+        limitations: v2Limitations,
         suggestedAttention: 'مراجعة أعلى عوامل الخطر لكل قسم في مركز المخاطر مع فتح سجلات المصدر لكل موظف.',
       });
     }
+  } else {
+  // ── 1b) risk-v1 — org average over scored months (today's behaviour) ──
+    const scored = input.riskTrend.filter((m) => m.averageScore !== null);
+    if (scored.length >= 2) {
+      const a = scored[scored.length - 2];
+      const b = scored[scored.length - 1];
+      const delta = Math.round(((b.averageScore ?? 0) - (a.averageScore ?? 0)) * 10) / 10;
+      if (delta > 0) {
+        push({
+          kind: 'RISK_TREND_WORSENING',
+          level: (b.averageScore ?? 0) >= t.riskHighBand ? 'urgent' : 'attention',
+          title: `ارتفاع متوسط درجات الخطر التنظيمية بمقدار ${delta} نقطة`,
+          what: `متوسط درجات الخطر الشهرية ارتفع من ${a.averageScore} في ${a.monthKey} إلى ${b.averageScore} في ${b.monthKey} (حساب قانوني شهر-مُنسب عبر محرك المخاطر القانوني).`,
+          period: input.periodLabel,
+          population: 'الموظفون ضمن نطاق صلاحياتك',
+          evidence: {
+            recordCount: b.sourceCounts.followUps + (input.riskTrend[input.riskTrend.length - 1]?.sourceCounts.followUps ?? 0),
+            recordIds: [],
+            employeeIds: [],
+            departments: [],
+          },
+          whyItMatters: 'ارتفاع متوسط الخطر يعني تزايد العوامل المسجلة (متابعات/خصومات/شكاوى/كابا) — يحتاج توجيهاً إدارياً قبل تحوله لحالات حرجة.',
+          limitations: [
+            'المقارنة بين شهرين مسجلين فقط — الأشهر الأخرى قد تكون بدون بيانات.',
+            'الأرقام تعتمد على التغطية الرصدية: شهر بمتابعات أقل قد يبدو أفضل زوراً.',
+          ],
+          suggestedAttention: 'مراجعة أعلى عوامل الخطر لكل قسم في مركز المخاطر مع فتح سجلات المصدر لكل موظف.',
+        });
+      }
+  }
   }
 
   // ── 2) Monitoring gap (zero follow-up months — honesty disclosure) ──

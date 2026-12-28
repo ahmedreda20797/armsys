@@ -16,6 +16,8 @@
 
 import type { CAPACase, FollowUp } from '@/types';
 import { computeRisk } from '@/lib/metrics/riskMetrics';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
+import type { RiskConsumerAuthority } from '@/lib/risk-assessment/consumer';
 import type { EmployeePerformanceDataset } from '@/lib/performance-intelligence';
 import type { EmployeeHrMonthSummary } from '@/lib/employee-performance';
 import {
@@ -78,6 +80,19 @@ export interface AssembleHrEmployeeDecisionInput {
   /** Stored HR deduction month summary (null when no records for the period). */
   hrMonth: EmployeeHrMonthSummary | null;
   now: Date;
+  /**
+   * The canonical risk-v2 assessment for the frame ending at `monthKey`
+   * (docs/RISK-METHODOLOGY.md §11). Omitted / null = could not be
+   * computed — the legacy risk fields are then the only risk result
+   * and the status rules read them under either authority.
+   */
+  riskAssessment?: RiskAssessmentSummary | null;
+  /**
+   * Which engine the status rules' risk branches read. Omitted = the
+   * shipped RISK_CONSUMER_AUTHORITY (§11) — production callers never
+   * pass it; tests pin both branches explicitly.
+   */
+  riskAuthority?: RiskConsumerAuthority;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -352,6 +367,8 @@ export function buildHrEmployeeDecisionReport(
     kpi,
     riskScore: risk.score,
     riskLevel: risk.level,
+    riskAssessment: input.riskAssessment ?? null,
+    riskAuthority: input.riskAuthority,
   });
   const action = buildRecommendedAction(evaluation);
 
@@ -394,6 +411,10 @@ export function buildHrEmployeeDecisionReport(
     momDeltaPoints: kpi.momDeltaPoints,
     riskLevel: risk.level,
     riskScore: risk.score,
+    // Which engine the risk rules read + the canonical v2 assessment
+    // (null = unavailable — never "no risk").
+    riskBasis: evaluation.riskBasis,
+    riskAssessment: evaluation.riskAssessment,
   };
 
   const employee: HrDecisionEmployeeHeader = {

@@ -49,6 +49,7 @@ describe('group report contract (§GROUP-REPORTING)', () => {
         dimensionStatuses: { quality: 'STABLE' },
         qualityPercent: 90, bookingCompletion: 80, employeeActionFollowUpCompletion: 70,
         attendanceCompliance: 96, closedDeals: 3, riskScore: null, riskLevel: null,
+        riskAssessment: null,
         hasData: true,
       },
       {
@@ -58,6 +59,7 @@ describe('group report contract (§GROUP-REPORTING)', () => {
         dimensionStatuses: { quality: 'NEEDS_ATTENTION' },
         qualityPercent: 60, bookingCompletion: 50, employeeActionFollowUpCompletion: null,
         attendanceCompliance: 88, closedDeals: 1, riskScore: null, riskLevel: null,
+        riskAssessment: null,
         hasData: true,
       },
     ];

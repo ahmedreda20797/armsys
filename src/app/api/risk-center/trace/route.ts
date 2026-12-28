@@ -16,6 +16,21 @@ import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
 import { buildRiskFactors, thirtyDaysAgoKey, type RiskFactorRecords } from '@/lib/risk-intelligence/factors';
 import { RISK_FACTOR_LABELS } from '@/lib/risk-intelligence/labels';
 import { getSimpleListLabels } from '@/lib/master-data/simple-lists';
+// ── risk-v2 (docs/RISK-METHODOLOGY.md) — the canonical assessment and
+//    its full evidence trace, computed alongside v1 until validated.
+//    A v2 engine failure degrades to an explicit `available:false`
+//    envelope; the v1 fields below are still returned. ──
+import { assessEmployeeScope } from '@/lib/risk-assessment/data/assess-scope';
+import {
+  buildTraceEvidence,
+  buildTraceRecords,
+  resolveFrameEndMonth,
+  v2Envelope,
+  v2TraceUnavailable,
+  type V2TraceAssessment,
+} from '@/lib/risk-assessment/data/dto';
+import { viewerSourceVisibility } from '@/lib/risk-assessment/data/viewer';
+import { projectAssessment } from '@/lib/risk-assessment/projection';
 
 /**
  * GET /api/risk-center/trace — Phase 3 §6.4 source traceability.
@@ -31,6 +46,13 @@ import { getSimpleListLabels } from '@/lib/master-data/simple-lists';
  *   • an explicit monitoring-coverage note for month mode: how many
  *     follow-ups were recorded in the month (a low-coverage month
  *     means a low score is NOT proof of improvement).
+ *
+ * risk-v2 (docs/RISK-METHODOLOGY.md §9) rides in `riskAssessment`:
+ * the canonical assessment for the 3-month frame ending at `month`
+ * (or the current month) with its evidence breakdown — incidents
+ * included in the score, history in the two preceding frames,
+ * organizational attributions, pending verifications and excluded
+ * records with their reasons — plus projection-only record summaries.
  *
  * Authorization: riskCenter:view + the target employee must be inside
  * the caller's scope (fail-closed 404, anti-enumeration).
@@ -183,6 +205,62 @@ export async function GET(request: NextRequest) {
       };
     }
 
+    // ═══════════════════════════════════════════════════
+    //  risk-v2 — the canonical assessment + its evidence trace (§9).
+    //  `month` is the FRAME'S END month (§6.1): the three calendar
+    //  months ending there. The calculation has NO viewer permission
+    //  parameter — the classification, index, status and confidence
+    //  below are the same for every viewer; only the evidence detail
+    //  (members, records, pending, excluded) is projected through the
+    //  viewer's section gate.
+    // ═══════════════════════════════════════════════════
+    const riskAssessment: V2TraceAssessment = await (async (): Promise<V2TraceAssessment> => {
+      const { visibility, kpiVisible, restrictedSources } = viewerSourceVisibility(auth.permissions);
+      const v2Context = { now, restrictedSources };
+      const { endMonth, invalid } = resolveFrameEndMonth(monthKey, now);
+      if (invalid) return v2TraceUnavailable(v2Context, 'INVALID_MONTH');
+      try {
+        const scopeAssessment = await assessEmployeeScope({
+          endMonth,
+          now,
+          onlyEmployeeIds: [employeeId],
+          recordScope: scopeCtx.isUnrestricted ? undefined : new Set(scopedEmployees.map((e: { id: string }) => e.id)),
+        });
+        const result = scopeAssessment.assessmentFor(employeeId);
+        if (!result) return v2TraceUnavailable(v2Context, 'NO_ASSESSMENT');
+
+        // Record summaries are looked up in the SAME restricted tables
+        // the engine read (no second retrieval path).
+        const evidence = buildTraceEvidence(result, { visibility, kpiVisible });
+        const records = buildTraceRecords(evidence, {
+          rows: {
+            followUps: scopeAssessment.tables.followUps,
+            observations: scopeAssessment.tables.observations,
+            qualityDeductions: scopeAssessment.tables.qualityDeductions,
+            hrDeductions: scopeAssessment.tables.hrDeductions,
+            complaints: scopeAssessment.tables.complaints,
+            capaCases: scopeAssessment.tables.capaCases,
+            attendanceResults: scopeAssessment.tables.attendanceResults,
+          },
+        }, visibility);
+
+        return {
+          ...v2Envelope(v2Context, {
+            assessmentMode: scopeAssessment.assessmentMode,
+            frame: scopeAssessment.frame,
+            sourcesStatus: scopeAssessment.sourcesStatus,
+          }),
+          employeeId,
+          assessment: projectAssessment(result, { visibility, kpiVisible }),
+          evidence,
+          records,
+        };
+      } catch (error) {
+        console.error('[GET /api/risk-center/trace] risk-v2 assessment failed (v1 fields unaffected):', error);
+        return v2TraceUnavailable(v2Context, 'ENGINE_UNAVAILABLE');
+      }
+    })();
+
     return NextResponse.json({
       employeeId,
       employeeName: typeof employee.name === 'string' ? employee.name : null,
@@ -208,6 +286,8 @@ export async function GET(request: NextRequest) {
       monitoringCoverage,
       capaIds: bundle?.capaIds ?? [],
       generatedAt: now.toISOString(),
+      // ── risk-v2 (parallel until validated — compat plan §11) ──
+      riskAssessment,
     });
   } catch (error) {
     console.error('[GET /api/risk-center/trace] Error:', error);

@@ -15,6 +15,23 @@ import {
 // Phase 3 — the ONE shared factor-counting implementation (extracted
 // verbatim from this route; adds per-factor record-id traceability).
 import { buildRiskFactors, thirtyDaysAgoKey, type RiskFactorRecords } from '@/lib/risk-intelligence/factors';
+// ── risk-v2 (docs/RISK-METHODOLOGY.md) — computed alongside v1 until
+//    validated. The v1 fields below are UNCHANGED; v2 rides in
+//    `riskAssessment` with its own methodology version. A v2 engine
+//    failure degrades to an explicit `available:false` envelope — the
+//    v1 fields are still returned (missing ≠ zero). ──
+import { assessEmployeeScope } from '@/lib/risk-assessment/data/assess-scope';
+import {
+  projectOrganizationalRisk,
+  resolveFrameEndMonth,
+  v2CountSummary,
+  v2EmployeeRow,
+  v2Envelope,
+  v2ListUnavailable,
+  type V2ListAssessment,
+} from '@/lib/risk-assessment/data/dto';
+import { scopedOrganizationalInput, viewerSourceVisibility } from '@/lib/risk-assessment/data/viewer';
+import { assessOrganizationalRisk } from '@/lib/risk-assessment/organizational-risk';
 
 interface EmployeeRisk {
   employeeId: string;
@@ -280,6 +297,82 @@ export async function GET(request: NextRequest) {
       dept.avgScore = dept.count > 0 ? Math.round(dept.totalScore / dept.count) : 0;
     }
 
+    // ═══════════════════════════════════════════════════
+    //  risk-v2 — canonical multi-source assessment (§9).
+    //  One calculation per person, computed with NO viewer
+    //  permission parameter; the response below projects evidence
+    //  detail through THIS viewer's section gate. The classification,
+    //  index, status and confidence are identical for every
+    //  viewer of the same employee.
+    //
+    //  The `month` parameter is the FRAME'S END month (§6.1) — the
+    //  three calendar months ending there. A frame that has not
+    //  started yet is reported unavailable, never assessed.
+    // ═══════════════════════════════════════════════════
+    const riskAssessment: V2ListAssessment = await (async (): Promise<V2ListAssessment> => {
+      const { visibility, kpiVisible, restrictedSources } = viewerSourceVisibility(auth.permissions);
+      const v2Context = { now, restrictedSources };
+      const { endMonth, invalid } = resolveFrameEndMonth(monthKey, now);
+      if (invalid) return v2ListUnavailable(v2Context, 'INVALID_MONTH');
+      try {
+        const scopeAssessment = await assessEmployeeScope({
+          endMonth,
+          now,
+          // Engine loop restricted to the viewer's scope; a restricted
+          // viewer's evidence set is ALSO reduced to in-scope-owned
+          // records (the M0.5 boundary) so no out-of-scope record can
+          // reach their result through a duplicate employee record.
+          onlyEmployeeIds: scopedEmployees.map((e: { id: string }) => e.id),
+          recordScope: scopeCtx.isUnrestricted ? undefined : new Set(scopedEmployees.map((e: { id: string }) => e.id)),
+        });
+        const unrestricted = scopeCtx.isUnrestricted;
+        const orgInput = scopedOrganizationalInput(
+          scopeAssessment,
+          scopedEmployees.map((e: { id: string }) => e.id),
+          unrestricted,
+        );
+        const departmentOf = (employeeId: string): string | null => {
+          const record = scopeAssessment.tables.employees.find((e) => e.id === employeeId);
+          const label = record ? scopeAssessment.labels.get(record.id) : null;
+          if (label?.department) return label.department;
+          // Identity fallback: another record of the same person.
+          const key = scopeAssessment.identityOfRecord(employeeId);
+          return key ? scopeAssessment.labels.get(scopeAssessment.primariesByIdentity.get(key)?.id ?? '')?.department ?? null : null;
+        };
+        const organizationalRisk = projectOrganizationalRisk(
+          assessOrganizationalRisk({
+            incidents: orgInput.incidents,
+            items: orgInput.items,
+            frame: scopeAssessment.frame,
+            now,
+            departmentOfEmployee: departmentOf,
+          }),
+          visibility,
+        );
+
+        const rows = scopedEmployees
+          .map((emp: { id: string }) => {
+            const result = scopeAssessment.assessmentFor(emp.id);
+            return result ? v2EmployeeRow(result, { visibility, kpiVisible }) : null;
+          })
+          .filter((row): row is NonNullable<typeof row> => row !== null);
+
+        return {
+          ...v2Envelope(v2Context, {
+            assessmentMode: scopeAssessment.assessmentMode,
+            frame: scopeAssessment.frame,
+            sourcesStatus: scopeAssessment.sourcesStatus,
+          }),
+          employees: rows,
+          summary: v2CountSummary(rows),
+          organizationalRisk,
+        };
+      } catch (error) {
+        console.error('[GET /api/risk-center] risk-v2 assessment failed (v1 fields unaffected):', error);
+        return v2ListUnavailable(v2Context, 'ENGINE_UNAVAILABLE');
+      }
+    })();
+
     return NextResponse.json({
       employees: filtered,
       summary: {
@@ -298,6 +391,10 @@ export async function GET(request: NextRequest) {
       basisLabel: monthScoped
         ? `عوامل الخطر المسجلة خلال ${monthKey}`
         : 'إجمالي السجل — كل الفترات (بدون تحديد فترة)',
+      // ── risk-v2 (parallel until validated — compat plan §11).
+      // NOTE: the legacy engine above stays the displayed authority
+      // until risk-v2 is validated. ──
+      riskAssessment,
     });
   } catch (error) {
     console.error('[GET /api/risk-center] Error:', error);

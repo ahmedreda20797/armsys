@@ -266,6 +266,52 @@ function getRiskLevel(score: number, locale: Locale): { label: string; color: st
   return { label: pickLabel(['منخفض', 'Low'], locale), color: 'text-green-400 bg-green-500/15 border-green-500/30' };
 }
 
+// ══════════════════════════════════════════════════════════════
+//  risk-v2 (docs/RISK-METHODOLOGY.md §11) — the canonical assessment
+//  carried beside the legacy follow-up-domain score. A non-assessed
+//  status names itself; it is never read as a level.
+// ══════════════════════════════════════════════════════════════
+
+type RiskV2Employee = { status: string; classification: string | null; index: number | null };
+type RiskV2Envelope = {
+  available: boolean;
+  frame: { from: string; to: string } | null;
+  summary: {
+    employees: number;
+    byClassification: Record<string, number>;
+    notAssessed: number;
+    pendingVerification: number;
+  } | null;
+  employees: Record<string, RiskV2Employee>;
+} | null;
+
+const V2_CLASS_LABELS: Record<string, [string, string]> = {
+  critical: ['حرج', 'Critical'],
+  high: ['مرتفع', 'High'],
+  medium: ['متوسط', 'Medium'],
+  low: ['منخفض', 'Low'],
+};
+const V2_CLASS_COLORS: Record<string, string> = {
+  critical: 'text-red-400 bg-red-500/15 border-red-500/30',
+  high: 'text-orange-400 bg-orange-500/15 border-orange-500/30',
+  medium: 'text-yellow-400 bg-yellow-500/15 border-yellow-500/30',
+  low: 'text-green-400 bg-green-500/15 border-green-500/30',
+};
+const V2_STATUS_LABELS: Record<string, [string, string]> = {
+  PENDING_VERIFICATION: ['بانتظار التحقق', 'Pending verification'],
+  NO_IDENTIFIED_RISK: ['لا خطر مُحدد', 'No identified risk'],
+  INSUFFICIENT_DATA: ['بيانات غير كافية', 'Insufficient data'],
+};
+
+function getV2EmployeeBadge(v2: RiskV2Employee | null | undefined, locale: Locale): { label: string; color: string } | null {
+  if (!v2) return null;
+  if (v2.status === 'ASSESSED' && v2.classification && V2_CLASS_LABELS[v2.classification]) {
+    return { label: V2_CLASS_LABELS[v2.classification][locale === 'ar' ? 0 : 1], color: V2_CLASS_COLORS[v2.classification] };
+  }
+  const status = V2_STATUS_LABELS[v2.status];
+  return status ? { label: status[locale === 'ar' ? 0 : 1], color: 'text-slate-400 bg-slate-500/10 border-slate-500/30' } : null;
+}
+
 // ═══════════════════════════════════════════════════
 //  Empty Form State
 // ═══════════════════════════════════════════════════
@@ -585,6 +631,8 @@ export default function FollowUpsPage() {
   // §5.2 — server pagination metadata (always present since the fix).
   const meta = followUpsQuery.data?.meta;
   const employeeRiskScores = followUpsQuery.data?.employeeRiskScores ?? {};
+  // risk-v2 (§11) — the canonical assessment beside the legacy scores.
+  const riskAssessmentV2 = (followUpsQuery.data?.riskAssessment ?? null) as RiskV2Envelope;
   // §UNIFIED-NOTIFICATIONS-CLEANUP — the cross-month overdue/due-today
   // payload no longer travels with the list response (its only reader,
   // the page-level alert bar, is removed). The centralized surfaces
@@ -722,11 +770,16 @@ export default function FollowUpsPage() {
 
   // ═══ Group by Employee ═══
   const groupedByEmployee = useMemo(() => {
-    const map = new Map<string, { employee: Employee | null; followUps: FollowUp[]; riskScore: number }>();
+    const map = new Map<string, { employee: Employee | null; followUps: FollowUp[]; riskScore: number; v2: RiskV2Employee | null }>();
     for (const item of filtered) {
       if (!map.has(item.employeeId)) {
         const emp = employeeById.get(item.employeeId) || null;
-        map.set(item.employeeId, { employee: emp, followUps: [], riskScore: employeeRiskScores[item.employeeId] || 0 });
+        map.set(item.employeeId, {
+          employee: emp,
+          followUps: [],
+          riskScore: employeeRiskScores[item.employeeId] || 0,
+          v2: riskAssessmentV2?.employees?.[item.employeeId] ?? null,
+        });
       }
       map.get(item.employeeId)!.followUps.push(item);
     }
@@ -735,7 +788,7 @@ export default function FollowUpsPage() {
       const nameB = b.employee?.name || b.followUps[0]?.employeeName || '';
       return nameA.localeCompare(nameB, 'ar');
     });
-  }, [filtered, employees, employeeRiskScores]);
+  }, [filtered, employees, employeeRiskScores, riskAssessmentV2]);
 
   // ═══ Stats — §P1-FIX: the server computes them over the FULL filtered
   //  population (meta.stats), not the 50-record slice. Client fallback
@@ -1094,6 +1147,32 @@ export default function FollowUpsPage() {
         </div>
       </motion.div>
 
+      {/* ═══ risk-v2 (§11) — the canonical frame summary beside the v1 stats:
+          counts only, never an average of the matrix index. ═══ */}
+      {riskAssessmentV2?.available && riskAssessmentV2.summary && (
+        <div className="rounded-lg border border-brand-500/25 bg-brand-500/5 px-3.5 py-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]">
+          <span className="text-brand-400 font-medium">
+            <T>التصنيف المنهجي للمخاطر</T>
+            {riskAssessmentV2.frame && (
+              <span className="text-slate-500 font-normal" dir="ltr"> · {riskAssessmentV2.frame.from} → {riskAssessmentV2.frame.to}</span>
+            )}
+          </span>
+          {(['critical', 'high', 'medium', 'low'] as const).map((c) => (
+            <span key={c} className={V2_CLASS_COLORS[c].split(' ')[0]}>
+              {pickLabel(V2_CLASS_LABELS[c], locale)}: {formatInteger(riskAssessmentV2.summary!.byClassification[c] ?? 0, locale)}
+            </span>
+          ))}
+          <span className="text-slate-400">
+            <T>بانتظار التحقق</T>: {formatInteger(riskAssessmentV2.summary.pendingVerification, locale)}
+          </span>
+          {riskAssessmentV2.summary.notAssessed > 0 && (
+            <span className="text-slate-500">
+              <T>بدون تقييم مقيَّم</T>: {formatInteger(riskAssessmentV2.summary.notAssessed, locale)}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* ═══ Filters ═══ */}
       <Card className="border-slate-700/40 bg-slate-800/30">
         <CardContent className="p-3">
@@ -1397,7 +1476,7 @@ export default function FollowUpsPage() {
       ) : (
         /* ═══ CARD VIEW ═══ */
         <motion.div variants={containerVariants} initial="hidden" animate="visible" className="space-y-4">
-          {groupedByEmployee.map(({ employee, followUps: empFollowUps, riskScore }) => {
+          {groupedByEmployee.map(({ employee, followUps: empFollowUps, riskScore, v2 }) => {
             const empName = employee?.name || empFollowUps[0]?.employeeName || translateUIText('غير معروف', locale);
             const empDept = employee?.department || '';
             const empId = employee?.id || empFollowUps[0]?.employeeId;
@@ -1406,6 +1485,7 @@ export default function FollowUpsPage() {
             const empResolved = empFollowUps.filter(f => f.status === 'resolved' || f.status === 'closed').length;
             const empHigh = empFollowUps.filter(f => f.priorityLevel === 'high' || f.priorityLevel === 'critical').length;
             const risk = getRiskLevel(riskScore, locale);
+            const v2Badge = getV2EmployeeBadge(v2, locale);
             const isCollapsed = collapsedEmployees.has(empId);
 
             return (
@@ -1454,6 +1534,11 @@ export default function FollowUpsPage() {
                         {riskScore > 0 && (
                           <Badge variant="outline" className={`text-[10px] px-1.5 py-0 ${risk.color}`}>
                             <T>مخاطر: </T>{risk.label} ({formatInteger(riskScore, locale)})
+                          </Badge>
+                        )}
+                        {v2Badge && (
+                          <Badge variant="outline" className={`text-[10px] px-1.5 py-0 ${v2Badge.color}`} title={translateUIText('التصنيف المنهجي للمخاطر (إطار ثلاثي الأشهر)', locale)}>
+                            <T>تصنيف منهجي: </T>{v2Badge.label}
                           </Badge>
                         )}
                         <span className="text-slate-600 text-[10px]">{formatInteger(empFollowUps.length, locale)} <T>متابعة</T></span>

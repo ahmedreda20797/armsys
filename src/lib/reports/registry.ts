@@ -628,6 +628,12 @@ export const EMPLOYEE_PERFORMANCE_HISTORY_REPORT: RegisteredReport<Record<string
       { key: 'kpiBasis', label: 'أساس القيمة', origin: 'canonical', source: 'final-kpi', localize: 'system' },
       { key: 'riskScore', label: 'درجة الخطر', origin: 'canonical', source: 'risk' },
       { key: 'riskLevel', label: 'مستوى الخطر', origin: 'canonical', source: 'risk', localize: 'system' },
+      // risk-v2 (docs/RISK-METHODOLOGY.md §11) — the canonical frame assessment
+      // beside the legacy aggregates: مؤشر الخطر (a matrix position, never
+      // averaged), تصنيف الخطر and حالة التقييم.
+      { key: 'riskIndex', label: 'مؤشر الخطر', origin: 'canonical', source: 'risk' },
+      { key: 'riskClassification', label: 'تصنيف الخطر', origin: 'canonical', source: 'risk' },
+      { key: 'riskStatus', label: 'حالة التقييم', origin: 'canonical', source: 'risk' },
       { key: 'followUpsCount', label: 'سجلات الرصد', origin: 'raw' },
       { key: 'observationsCount', label: 'ملاحظات الجودة', origin: 'raw' },
       { key: 'deductionsCount', label: 'خصومات الجودة', origin: 'raw' },

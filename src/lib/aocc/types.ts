@@ -133,6 +133,11 @@ export interface EmployeeCorrelation {
   position: string | null;
   riskScore: number;
   riskLevel: PriorityLevel;
+  /** risk-v2 (docs/RISK-METHODOLOGY.md §11) — the canonical result beside the
+   *  legacy level. null = the engine did not run for this employee. */
+  riskStatus?: string | null;
+  riskClassification?: string | null;
+  riskIndex?: number | null;
   trend: TrendDirection;
   attendanceIssues: number;
   lateCount: number;
@@ -302,6 +307,9 @@ export interface RawDataBundle {
   complaintItems: any[];
   followUpItems: any[];
   riskEmployees: any[];
+  /** risk-v2 (§11) — the canonical rows of the Risk Center response, carried beside
+   *  the legacy rows. Absent/empty = the engine did not run (v1 behaviour stands). */
+  riskAssessmentEmployees?: any[];
   notifications: any[];
   activityLogs?: any[];
   riskSummary?: Record<string, any>;

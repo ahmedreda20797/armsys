@@ -289,8 +289,13 @@ export interface PredictiveAlert {
   type: PredictiveAlertType;
   /** Arabic headline. */
   title: string;
-  /** Probability 0-100 (heuristic, NOT a real ML score). */
-  probability: number;
+  /**
+   * Signal strength 0-100 — how strongly the OBSERVED indicators agree
+   * (heuristic combination, NOT an ML score). It is NOT a probability of
+   * the event and is never displayed with a percent sign
+   * (docs/RISK-METHODOLOGY.md §11).
+   */
+  signalStrength: number;
   /** The entity at risk (employee or department). */
   affectedName: string | null;
   affectedEmployeeId: string | null;

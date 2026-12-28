@@ -239,3 +239,99 @@ describe('employee-history — trend', () => {
     assert.deepEqual(trend.excludedBuckets, []);
   });
 });
+
+// ─────────────────────────────────────────────────────────────
+//  risk-v2 frame series (docs/RISK-METHODOLOGY.md §11)
+//  Latest + worst classification over ASSESSED frames; not-assessed
+//  months counted; the matrix index is NEVER averaged.
+// ─────────────────────────────────────────────────────────────
+
+import { buildRiskFrameFacts } from '../build';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
+
+const FRAME = { from: '2026-08', to: '2026-10', months: ['2026-08', '2026-09', '2026-10'] };
+
+function frameSummary(status: RiskAssessmentSummary['status'], classification: RiskAssessmentSummary['classification'], index: number | null): RiskAssessmentSummary {
+  return {
+    methodologyVersion: 'risk-v2',
+    configFingerprint: '00000000',
+    assessmentMode: 'RETROSPECTIVE',
+    frame: FRAME,
+    status,
+    classification,
+    index,
+    breadthRaised: false,
+    confidence: { level: 'MEDIUM', reasons: ['PARTIAL_SYSTEMATIC_COVERAGE'] },
+    incidentCount: 0,
+  };
+}
+
+describe('employee-history — risk-v2 frame facts (§11)', () => {
+  const frameByMonth = new Map<string, RiskAssessmentSummary>([
+    ['2026-10', frameSummary('ASSESSED', 'low', 3)],
+    // A critical frame in the middle — the WORST classification.
+    ['2026-11', frameSummary('ASSESSED', 'critical', 100)],
+    // The latest frame is not assessed (pending) — it contributes to
+    // notAssessedMonths and must NOT become the "latest classification".
+    ['2026-12', frameSummary('PENDING_VERIFICATION', null, null)],
+  ]);
+
+  it('series carries every assessed frame verbatim; the index is never averaged', () => {
+    const facts = buildRiskFrameFacts(['2026-10', '2026-11', '2026-12'], frameByMonth);
+    assert.equal(facts.riskFrameSeries.length, 3);
+    assert.deepEqual(facts.riskFrameSeries.map((p) => p.monthKey), ['2026-10', '2026-11', '2026-12']);
+    assert.deepEqual(facts.riskFrameSeries.map((p) => p.classification), ['low', 'critical', null]);
+    assert.deepEqual(facts.riskFrameSeries.map((p) => p.index), [3, 100, null]);
+    // No mean/index aggregation exists anywhere in the facts.
+    const keys = Object.keys(facts);
+    assert.ok(!keys.some((k) => k.toLowerCase().includes('average')));
+  });
+
+  it('latest classification = the LAST assessed frame; worst = highest rank; not-assessed counted', () => {
+    const facts = buildRiskFrameFacts(['2026-10', '2026-11', '2026-12'], frameByMonth);
+    assert.equal(facts.riskClassificationLatest, 'critical', '2026-11 is the last ASSESSED frame — the pending 2026-12 never fabricates one');
+    assert.equal(facts.riskClassificationWorst, 'critical');
+    assert.equal(facts.riskNotAssessedMonths, 1);
+  });
+
+  it('an unavailable engine (empty map) yields an empty series and no fabricated facts', () => {
+    const facts = buildRiskFrameFacts(['2026-10', '2026-11'], new Map());
+    assert.deepEqual(facts.riskFrameSeries, []);
+    assert.equal(facts.riskClassificationLatest, null);
+    assert.equal(facts.riskClassificationWorst, null);
+    assert.equal(facts.riskNotAssessedMonths, 2);
+  });
+
+  it('each bucket carries the frame assessment of its LAST month — beside, never merged into, the legacy aggregates', () => {
+    const records: BucketRecords = {
+      followUps: [], observations: [], qualityDeductions: [], hrDeductions: [],
+      complaints: [], capaCases: [], kpiMonths: [], attendanceResults: [],
+      now: NOW,
+      riskTables: { attendance: [], qualityDeductions: [], hrDeductions: [], followUps: [], complaints: [], capaCases: [] },
+      identity: 'e1',
+      riskFrameByMonth: frameByMonth,
+    };
+    const buckets = buildBuckets(records, ['2026-10', '2026-11'], 'month');
+    // November's bucket ends 2026-11 → the critical frame assessment.
+    assert.equal(buckets[1].risk.frameAssessment?.classification, 'critical');
+    assert.equal(buckets[1].risk.frameAssessment?.status, 'ASSESSED');
+    // The legacy fields are untouched (no incidents in the fixture → no factor bundle → null).
+    assert.equal(buckets[1].risk.averageScore, null);
+    assert.equal(buckets[1].risk.finalLevel, null);
+    // October's bucket ends 2026-10 → the low frame assessment.
+    assert.equal(buckets[0].risk.frameAssessment?.classification, 'low');
+  });
+
+  it('a month missing from the map = unavailable (null), never "no risk"', () => {
+    const records: BucketRecords = {
+      followUps: [], observations: [], qualityDeductions: [], hrDeductions: [],
+      complaints: [], capaCases: [], kpiMonths: [], attendanceResults: [],
+      now: NOW,
+      riskTables: { attendance: [], qualityDeductions: [], hrDeductions: [], followUps: [], complaints: [], capaCases: [] },
+      identity: 'e1',
+      riskFrameByMonth: new Map(),
+    };
+    const buckets = buildBuckets(records, ['2026-11'], 'month');
+    assert.equal(buckets[0].risk.frameAssessment, null);
+  });
+});

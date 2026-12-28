@@ -159,6 +159,9 @@ export default function AoccLayout() {
   const activityLogs = activityLogsQuery.data;
   const departmentAnalysis = riskCenterQuery.data?.departmentAnalysis;
   const riskSummary = riskCenterQuery.data?.summary;
+  // risk-v2 (docs/RISK-METHODOLOGY.md §11) — the canonical rows beside the
+  // legacy ones; read only under the risk-v2 consumer authority.
+  const riskAssessmentEmployees = riskCenterQuery.data?.riskAssessment?.employees ?? undefined;
 
   // ═══════════════════════════════════════════════════════════════
   //  INTELLIGENCE ENGINE — feed all data through the collector
@@ -171,11 +174,12 @@ export default function AoccLayout() {
     complaintItems,
     followUpItems,
     riskEmployees,
+    riskAssessmentEmployees,
     notifications,
     activityLogs,
     riskSummary,
     departmentAnalysis,
-  }), [stats, capaItems, complaintItems, followUpItems, riskEmployees, notifications, activityLogs, riskSummary, departmentAnalysis]);
+  }), [stats, capaItems, complaintItems, followUpItems, riskEmployees, riskAssessmentEmployees, notifications, activityLogs, riskSummary, departmentAnalysis]);
 
   // ── PART 1: Collect normalized events ──
   const events = useMemo(() => collectEvents(rawData), [rawData]);

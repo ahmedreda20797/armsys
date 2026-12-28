@@ -20,6 +20,15 @@ import { matchesEvidenceUrl } from '@/lib/search/search-url';
 import { deleteEvidenceObjects, promoteEvidenceImages } from '@/lib/evidence-storage';
 import { FirebaseConfigError } from '@/lib/firebase-server';
 import type { EvidenceItem } from '@/types';
+// ── risk-v2 (docs/RISK-METHODOLOGY.md §11) — carried beside the legacy
+//    employeeRiskScores. The canonical classification/pending counts
+//    describe the CURRENT 3-month frame of the filtered population;
+//    the legacy field is UNCHANGED and a v2 failure degrades to an
+//    explicit available:false — never a zero and never a thrown 500. ──
+import { loadConsumerRiskAssessments } from '@/lib/risk-assessment/data/consumer';
+import { monthKeyOfDate } from '@/lib/risk-assessment/frame';
+import { CONFIG_FINGERPRINT, RISK_METHODOLOGY_VERSION } from '@/lib/risk-assessment/methodology.v2';
+import type { AssessmentStatus, RiskClassification } from '@/lib/risk-assessment/types';
 
 const SCORE_MAP: Record<string, number> = { low: 1, medium: 3, high: 5, critical: 10 };
 const ACTIVE_FOLLOWUP_STATUSES = ['open', 'under_review', 'under_follow_up'] as const;
@@ -268,6 +277,63 @@ export async function GET(request: NextRequest) {
       empRiskMap.set(eid, risk.score);
     }
 
+    // ── risk-v2 (§11) — the canonical classification of the FULL
+    //    filtered population (not just the page slice), in ONE engine
+    //    pass. The viewer's scope is the read boundary (M0.5), exactly
+    //    as the Risk Center applies it. Degrade-safe by construction. ──
+    const now = new Date();
+    const v2EmployeeIds = [...new Set((records as any[]).map((r) => r.employeeId).filter(Boolean))];
+    const riskAssessment = await (async () => {
+      if (v2EmployeeIds.length === 0) {
+        return {
+          methodologyVersion: RISK_METHODOLOGY_VERSION, configFingerprint: CONFIG_FINGERPRINT,
+          available: false, unavailableReason: 'NO_ASSESSMENT' as const,
+          frame: null, assessmentMode: null,
+          summary: null, employees: {} as Record<string, { status: string; classification: string | null; index: number | null }>,
+        };
+      }
+      const loaded = await loadConsumerRiskAssessments({
+        endMonth: monthKeyOfDate(now),
+        now,
+        employeeIds: v2EmployeeIds,
+        scope: scopeCtx.isUnrestricted ? { unrestricted: true } : { employeeRecordIds: scopeCtx.employeeIds },
+        logTag: 'GET /api/follow-ups',
+      });
+      if (!loaded.available) {
+        return {
+          methodologyVersion: RISK_METHODOLOGY_VERSION, configFingerprint: CONFIG_FINGERPRINT,
+          available: false, unavailableReason: 'ENGINE_UNAVAILABLE' as const,
+          frame: null, assessmentMode: null,
+          summary: null, employees: {} as Record<string, { status: string; classification: string | null; index: number | null }>,
+        };
+      }
+      const summary = { low: 0, medium: 0, high: 0, critical: 0 } as Record<RiskClassification, number>;
+      let notAssessed = 0;
+      let pendingVerification = 0;
+      const employeesBlock: Record<string, { status: AssessmentStatus; classification: RiskClassification | null; index: number | null }> = {};
+      const seen = new Set<unknown>();
+      for (const eid of v2EmployeeIds) {
+        const person = loaded.byEmployeeId.get(eid);
+        if (!person) continue;
+        employeesBlock[eid] = { status: person.status, classification: person.classification, index: person.index };
+        if (seen.has(person)) continue; // one unit per person
+        seen.add(person);
+        if (person.status === 'PENDING_VERIFICATION') pendingVerification += 1;
+        if (person.status === 'ASSESSED' && person.classification) summary[person.classification] += 1;
+        else notAssessed += 1;
+      }
+      return {
+        methodologyVersion: loaded.methodologyVersion,
+        configFingerprint: CONFIG_FINGERPRINT,
+        available: true,
+        unavailableReason: null,
+        frame: loaded.frame,
+        assessmentMode: loaded.assessmentMode,
+        summary: { employees: seen.size, byClassification: summary, notAssessed, pendingVerification },
+        employees: employeesBlock,
+      };
+    })();
+
     // Enrich ONLY the page slice with employee name/department — one
     // cached employee read; records outside the page are never enriched.
     const recordsWithEmployee = await withEmployee(
@@ -279,6 +345,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       data,
       employeeRiskScores: Object.fromEntries(empRiskMap),
+      // ── risk-v2 (parallel until validated — compat plan §11) ──
+      riskAssessment,
       meta: {
         month: hasExplicitRange ? null : month,
         count: total,

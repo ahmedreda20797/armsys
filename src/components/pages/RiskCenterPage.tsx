@@ -30,6 +30,13 @@ import {
 } from 'lucide-react';
 import { PageIdentity } from '@/components/shared/PageIdentity';
 import { RiskEmployeeIntelligence } from '@/components/shared/RiskEmployeeIntelligence';
+import {
+  V2ClassificationBadge,
+  V2EmployeeAssessmentCard,
+  V2OrganizationalCard,
+  V2SummaryStrip,
+} from '@/components/shared/RiskAssessmentV2';
+import type { V2EmployeeRow, V2ListAssessment } from '@/lib/risk-assessment/contract';
 import { toast } from 'sonner';
 import { authFetch } from '@/lib/api-fetch';
 import { useQueryClient } from '@tanstack/react-query';
@@ -234,6 +241,16 @@ export default function RiskCenterPage() {
   const deptAnalysis = (riskQuery.data?.departmentAnalysis ?? {}) as Record<string, any>;
   const basis: 'rolling' | 'month' = riskQuery.data?.basis === 'month' ? 'month' : 'rolling';
   const basisLabel = riskQuery.data?.basisLabel || translateUIText('الفترة المحددة', locale);
+  // ── risk-v2 (docs/RISK-METHODOLOGY.md) — the canonical assessment
+  //    rides beside v1 until validated (compat plan §11). Shown only
+  //    when the engine ran (`available`); an unavailable envelope
+  //    renders nothing — missing is never zero.
+  const riskAssessment = (riskQuery.data?.riskAssessment ?? null) as V2ListAssessment | null;
+  const v2Rows = riskAssessment?.available && riskAssessment.employees
+    ? riskAssessment.employees
+    : [];
+  const v2RowOf = (employeeId: string): V2EmployeeRow | null =>
+    v2Rows.find((r) => r.employeeId === employeeId) ?? null;
   // Full skeleton only without a snapshot (§11); revalidation is subtle.
   const loading = canView && riskQuery.isLoading;
   const revalidating = canView && riskQuery.isFetching && !loading;
@@ -490,6 +507,13 @@ export default function RiskCenterPage() {
         </div>
       )}
 
+      {/* ═══ risk-v2 — the canonical methodology assessment, beside v1
+          during validation (compat plan §11). Rendered only when the
+          engine produced it; an unavailable envelope shows nothing. ═══ */}
+      {riskAssessment?.available && (
+        <V2SummaryStrip v2={riskAssessment} />
+      )}
+
       {/* ═══ Summary Stats ═══ */}
       <motion.div initial={{ opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }} className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
         <div className="rounded-lg border border-slate-700/25 bg-slate-800/40 px-3.5 py-2.5">
@@ -667,6 +691,9 @@ export default function RiskCenterPage() {
                         </th>
                       )}
                       <th className="text-right text-slate-400 text-[11px] font-medium px-3 py-2.5 whitespace-nowrap"><T>مستوى المخاطر</T></th>
+                      {/* risk-v2 — the canonical classification beside the
+                          legacy level during validation (§11). */}
+                      <th className="text-right text-slate-400 text-[11px] font-medium px-3 py-2.5 whitespace-nowrap"><T>التصنيف المنهجي</T></th>
                       <th className="text-right text-slate-400 text-[11px] font-medium px-3 py-2.5 whitespace-nowrap text-center"><T>حالات مفتوحة</T></th>
                       <th className="text-right text-slate-400 text-[11px] font-medium px-3 py-2.5 whitespace-nowrap text-center"><T>جودة</T></th>
                       <th className="text-right text-slate-400 text-[11px] font-medium px-3 py-2.5 whitespace-nowrap text-center"><T>موارد بشرية</T></th>
@@ -721,6 +748,23 @@ export default function RiskCenterPage() {
                               <div className={`w-1.5 h-1.5 rounded-full ${rl.dot}`} />
                               {rl.label}
                             </div>
+                          </td>
+                          {/* risk-v2 — status + classification + index (مؤشر الخطر). */}
+                          <td className="px-3 py-2.5 whitespace-nowrap">
+                            {(() => {
+                              const v2 = v2RowOf(emp.employeeId);
+                              if (!v2) return <span className="text-[10px] text-slate-700">—</span>;
+                              return (
+                                <div className="flex items-center gap-1.5">
+                                  <V2ClassificationBadge classification={v2.classification} index={v2.index} locale={locale} />
+                                  {v2.pendingCount > 0 && (
+                                    <span className="text-[9px] text-amber-300" title="سجلات غير محسومة">
+                                      {formatInteger(v2.pendingCount, locale)}⏳
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </td>
                           <td className="px-3 py-2.5 whitespace-nowrap text-center">
                             <Badge variant="outline" className={`text-[10px] ${emp.openCases > 0 ? 'bg-blue-500/15 text-blue-400 border-blue-500/25' : 'bg-slate-700/50 text-slate-500 border-slate-600/50'}`}>
@@ -891,6 +935,13 @@ export default function RiskCenterPage() {
                     </div>
                   </CardContent>
                 </Card>
+
+                {/* risk-v2 — the canonical methodology assessment beside
+                    the legacy score (compat plan §11). */}
+                {(() => {
+                  const v2 = v2RowOf(selectedEmployee.employeeId);
+                  return v2 ? <V2EmployeeAssessmentCard row={v2} /> : null;
+                })()}
 
                 {/* ═══ Phase 3 §6.3/§6.4 — 6-month canonical trend with
                     monitoring-coverage disclosure + on-demand source
@@ -1073,6 +1124,12 @@ export default function RiskCenterPage() {
             })}
           </div>
         </motion.div>
+      )}
+
+      {/* risk-v2 — department / process / organizational risk (domain C):
+          separate numbers from the employee assessment, never averaged. */}
+      {riskAssessment?.available && (
+        <V2OrganizationalCard v2={riskAssessment} />
       )}
 
       {/* §12 — the legacy CAPAQuickCreate dialog was replaced by the

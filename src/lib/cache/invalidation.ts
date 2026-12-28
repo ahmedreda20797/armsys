@@ -89,7 +89,9 @@ export const DOMAIN_DEPENDENCIES: Record<MutationDomain, readonly (readonly stri
   dashboardUsers: [['dashboard', 'users']],
 
   // Attendance: Home today-attendance metric + the subject's 360.
-  attendance: [['attendance'], ['home', 'stats']],
+  // riskCenter reads the canonical monthly RESULTS (risk-v2 evidence)
+  // generated from this surface, so their regeneration invalidates it.
+  attendance: [['attendance'], ['home', 'stats'], ['riskCenter']],
 
   // Requests: Home pending-requests metric (existing behavior).
   requests: [['requests'], ['home', 'stats']],
@@ -136,8 +138,10 @@ export const DOMAIN_DEPENDENCIES: Record<MutationDomain, readonly (readonly stri
   employeePerformance: [], // subject-scoped — built from ctx
 
   // Month close/reopen: the affected month + any snapshot lists +
-  // the KPI dashboard (existing behavior preserved).
-  kpiSnapshots: [['kpi', 'snapshots'], ['kpi', 'dashboard']],
+  // the KPI dashboard (existing behavior preserved). risk-v2 reads
+  // frozen month snapshots as its KPI supporting signal — a changed
+  // snapshot changes that signal.
+  kpiSnapshots: [['kpi', 'snapshots'], ['kpi', 'dashboard'], ['riskCenter']],
 
   kpiDashboard: [['kpi', 'dashboard']],
 

@@ -19,7 +19,10 @@ import { loadOrgIndex, resolveEmployeeOrgLabelsMap } from '@/lib/reports/employe
 import { resolveEmployeeCompanyNodeId } from '@/lib/organization';
 import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
 import { monthKeyOfDisplayDate } from '@/lib/performance-intelligence/month-attribution';
-import { buildBuckets, buildCoverage, buildHistoryTrend, buildTimeline } from './build';
+import { buildBuckets, buildCoverage, buildHistoryTrend, buildRiskFrameFacts, buildTimeline } from './build';
+import { assessScopeTrend } from '@/lib/risk-assessment/data/assess-scope';
+import { summarizeAssessment } from '@/lib/risk-assessment/assessment';
+import type { RiskAssessmentSummary } from '@/lib/risk-assessment/contract';
 import type {
   EmployeeHistoryDataset,
   HistoryGranularity,
@@ -242,6 +245,30 @@ export async function buildEmployeeHistory(input: BuildEmployeeHistoryInput): Pr
       return out;
     });
 
+  // ── risk-v2 — the per-frame canonical series over the window (§11) ──
+  // ONE population pass; each window month becomes the END of its own
+  // 3-month frame, assessed through the same engine the Risk Center
+  // uses. It never fails the history view: an engine failure yields an
+  // empty series, null classification facts and an explicit note —
+  // never "no risk" and never a zero-filled count.
+  let riskFrameByMonth = new Map<string, RiskAssessmentSummary>();
+  let riskFacts: ReturnType<typeof buildRiskFrameFacts> | null = null;
+  try {
+    const scope = await assessScopeTrend({
+      endMonths: windowMonths,
+      now,
+      onlyEmployeeIds: [input.employeeId],
+      recordScope: new Set([input.employeeId]),
+    });
+    for (const frame of scope.frames) {
+      const result = scope.assessmentFor(frame.monthKey, input.employeeId);
+      if (result) riskFrameByMonth.set(frame.monthKey, summarizeAssessment(result.assessment));
+    }
+    riskFacts = buildRiskFrameFacts(windowMonths, riskFrameByMonth);
+  } catch (error) {
+    console.error('[employee-history] risk-v2 frame series unavailable:', error);
+  }
+
   // ── Buckets + timeline + trend ──
   const buckets = buildBuckets(
     {
@@ -256,6 +283,9 @@ export async function buildEmployeeHistory(input: BuildEmployeeHistoryInput): Pr
       now,
       riskTables: { ...riskTables, attendance: attendanceAsFactorRecords },
       identity,
+      // risk-v2 — the per-frame canonical series attached beside the
+      // legacy aggregates (§11). Absent months = unavailable.
+      riskFrameByMonth: riskFrameByMonth,
     },
     windowMonths,
     input.granularity,
@@ -284,6 +314,7 @@ export async function buildEmployeeHistory(input: BuildEmployeeHistoryInput): Pr
   if (!isFullHistory) notes.push(`النافذة محدودة بـ ${MAX_WINDOW_MONTHS} شهراً كحد أقصى لأغراض الأداء.`);
   if (coverage.monthsWithoutKpi.length > 0) notes.push(`${coverage.monthsWithoutKpi.length} شهراً بلا لقطة KPI مخزنة (شهور مفتوحة تاريخياً أو قبل تشغيل النظام) — قيمها غير متاحة ولا تعاد صياغتها.`);
   if (coverage.orgContextIsCurrentOnly) notes.push('السياق التنظيمي التاريخي غير متوفر بالكامل — القسم/الفريق الحالي هو المعروض، وما تحمله اللقطات المغلقة يُستخدم حيث يوجد.');
+  if (!riskFacts) notes.push('السلسلة المنهجية للمخاطر (risk-v2) غير متاحة لهذه الفترة — العروض القديمة للخطر تظل كما هي.');
 
   return {
     datasetKind: 'EMPLOYEE_HISTORY_INTELLIGENCE',
@@ -304,6 +335,11 @@ export async function buildEmployeeHistory(input: BuildEmployeeHistoryInput): Pr
     buckets,
     trend,
     timeline,
+    // risk-v2 frame series — null facts when the engine could not run.
+    riskFrameSeries: riskFacts?.riskFrameSeries ?? [],
+    riskClassificationLatest: riskFacts?.riskClassificationLatest ?? null,
+    riskClassificationWorst: riskFacts?.riskClassificationWorst ?? null,
+    riskNotAssessedMonths: riskFacts ? riskFacts.riskNotAssessedMonths : null,
     dataQuality: { unattributedRecords: unattributed, notes },
     generatedAt: now.toISOString(),
   };
