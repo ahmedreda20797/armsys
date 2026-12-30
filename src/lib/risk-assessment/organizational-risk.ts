@@ -54,7 +54,11 @@ export interface OrganizationalRiskAssessment {
   /** Process view: organizational incidents by the CAPA issue category and root cause. */
   processView: Array<{
     category: string;
+    /** Resolved business label of `category` — raw keys never render (§1.4). */
+    categoryLabel?: string;
     rootCause: string | null;
+    /** Resolved business label of `rootCause`. */
+    rootCauseLabel?: string;
     responsibility: string;
     incidentCount: number;
     /** Evidence sources behind the group — the viewer projection joins on them (§9). */

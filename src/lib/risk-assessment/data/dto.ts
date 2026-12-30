@@ -39,6 +39,8 @@ import {
 } from '../contract';
 import { assessmentModeFor, frameFor, isFutureMonth, isValidMonthKey, monthKeyOfDate, windowMonthsOf } from '../frame';
 import { CONFIG_FINGERPRINT, FRAME_MONTHS, RISK_METHODOLOGY_VERSION } from '../methodology.v2';
+import { categoryLabel, followUpTypeLabel, complaintTypeLabel, deductionTypeLabel, capaIssueCategoryLabel, capaRootCauseLabel, type PresentationLabels } from '../presentation';
+import { dimensionDisplayRowsOf } from '../dimension-display';
 import type { OrganizationalRiskAssessment } from '../organizational-risk';
 import {
   projectAssessment,
@@ -201,6 +203,9 @@ export function v2EmployeeRow(
       index: d.index,
       scenarioCount: d.scenarios.length,
     })),
+    // §1.1 — the complete five-dimension display set (derived display
+    // rows; the canonical classification/index above are untouched).
+    dimensionStates: dimensionDisplayRowsOf(projected),
     kpiSignal: projected.kpiSignal,
     correctiveEffectiveness: projected.correctiveEffectiveness,
   };
@@ -242,7 +247,7 @@ const MAX_EXCLUDED_ITEMS = 150;
 
 export function buildTraceEvidence(
   result: AssessEmployeeResult,
-  options: ProjectionOptions & { maxExcluded?: number },
+  options: ProjectionOptions & { maxExcluded?: number; labels?: PresentationLabels },
 ): TraceEvidence {
   const { assessment, evidence } = result;
   const restricted = restrictedIn(options.visibility);
@@ -258,6 +263,10 @@ export function buildTraceEvidence(
   const toTrace = (incident: Incident, scenarioCategory: RiskCategory | null): TraceIncident => ({
     key: incident.key,
     category: incident.category,
+    // §1.4 — the business label resolves server-side, AFTER the
+    // restricted-source projection: a hidden source can never leak a
+    // label the viewer may not see.
+    categoryLabel: categoryLabel(incident.category, 'ar', options.labels),
     dimension: incident.dimension,
     severity: incident.severity ? incident.severity.value : null,
     isoDay: incident.isoDay,
@@ -405,6 +414,59 @@ const SUMMARY_FIELDS: Record<RecordSource, (row: RawRow) => RawRow> = {
   }),
 };
 
+/** Stored status vocabularies that appear as a summary's secondary text. */
+const STATUS_AR: Record<string, string> = {
+  // follow-ups
+  open: 'مفتوحة', under_review: 'قيد المراجعة', under_follow_up: 'قيد المتابعة',
+  resolved: 'منتهية', cancelled: 'ملغاة', closed: 'مغلقة', done: 'منجزة',
+  // approvals / deductions
+  draft: 'مسودة', pending: 'بانتظار الاعتماد', approved: 'معتمد', rejected: 'مرفوض',
+  // complaints
+  new: 'جديدة', in_progress: 'قيد المعالجة', resolved_accepted: 'تم قبول الحل', closed_no_action: 'أُغلقت دون إجراء',
+  // CAPA
+  investigation: 'تحقيق', root_cause_analysis: 'تحليل السبب الجذري', corrective_action: 'الإجراء التصحيحي',
+  preventive_action: 'الإجراء الوقائي', verification: 'التحقق', reopened: 'أُعيد فتحها',
+};
+
+/** Arabic status label for a summary row — unknown keys stay readable. */
+function statusAr(value: string | null): string | null {
+  if (!value) return null;
+  return STATUS_AR[value] ?? value;
+}
+
+/**
+ * §1.4 — resolved business labels for exactly the fields that render.
+ * Applied per summary AFTER the restricted-source projection, with
+ * master-data maps the caller loaded (never a second read here).
+ */
+function withSummaryLabels(
+  source: RecordSource,
+  summary: RawRow,
+  labels?: PresentationLabels,
+): RawRow {
+  switch (source) {
+    case 'followUp':
+      return { ...summary, typeLabel: followUpTypeLabel(summary.type as string | null, 'ar', labels), statusLabel: statusAr(summary.status as string | null) };
+    case 'observation':
+      return { ...summary, categoryLabel: categoryLabel(summary.categoryId ? `obs:${summary.categoryId}` : null, 'ar', labels) };
+    case 'qualityDeduction':
+      return { ...summary, typeLabel: deductionTypeLabel(summary.type as string | null, 'ar'), statusLabel: statusAr(summary.approvalStatus as string | null) };
+    case 'hrDeduction':
+      return { ...summary, typeLabel: deductionTypeLabel(summary.type as string | null, 'ar'), statusLabel: statusAr(summary.status as string | null) };
+    case 'complaint':
+      return { ...summary, complaintTypeLabel: complaintTypeLabel(summary.complaintType as string | null, 'ar', labels), statusLabel: statusAr(summary.status as string | null) };
+    case 'capa':
+      return {
+        ...summary,
+        issueCategoryLabel: capaIssueCategoryLabel(summary.issueCategory as string | null, 'ar'),
+        rootCauseLabel: capaRootCauseLabel(summary.rootCauseCategory as string | null, 'ar'),
+        statusLabel: statusAr(summary.status as string | null),
+      };
+    default:
+      return summary;
+  }
+}
+
 /** One summary per attendance DAY — the evidence unit. */
 function attendanceDaySummary(result: RawRow, date: string): RawRow {
   const day = (Array.isArray(result.daily) ? result.daily : []).find(
@@ -449,6 +511,7 @@ export function buildTraceRecords(
   evidence: TraceEvidence,
   records: TraceRecordsInput,
   visibility: SourceVisibility,
+  labels?: PresentationLabels,
 ): TraceRecordSummaries {
   const restricted = restrictedIn(visibility);
   const wanted = new Map<RiskSource, Set<string>>();
@@ -483,7 +546,7 @@ export function buildTraceRecords(
     const rowById = new Map(records.rows[table].map((row) => [row.id as string, row]));
     for (const id of ids(source)) {
       const row = rowById.get(id);
-      if (row) out[table].push(SUMMARY_FIELDS[source](row));
+      if (row) out[table].push(withSummaryLabels(source, SUMMARY_FIELDS[source](row), labels));
     }
   }
   // Attendance record ids are `${resultId}#${date}`.
@@ -586,6 +649,7 @@ export function v2TrendComparisons(
 export function projectOrganizationalRisk(
   org: OrganizationalRiskAssessment,
   visibility: SourceVisibility,
+  labels?: PresentationLabels,
 ): OrganizationalRiskAssessment {
   const restricted = restrictedIn(visibility);
   const visible = (sources: ReadonlyArray<RiskSource>): boolean =>
@@ -598,7 +662,17 @@ export function projectOrganizationalRisk(
     }))
     .filter((department) => department.scenarios.length > 0);
 
-  const processView = org.processView.filter((group) => visible(group.sources));
+  const processView = org.processView
+    .filter((group) => visible(group.sources))
+    .map((group) => ({
+      ...group,
+      // §1.4 — labels resolve AFTER the visibility filter (nothing
+      // reveals a hidden group by its label). Process-view categories
+      // may be dynamic (obs:/cmp: when no CAPA governs) — the general
+      // resolver covers both vocabularies.
+      categoryLabel: categoryLabel(group.category, 'ar', labels),
+      rootCauseLabel: group.rootCause ? capaRootCauseLabel(group.rootCause, 'ar') : undefined,
+    }));
   const unattributed = org.unattributed.filter((entry) => visible(entry.sources));
 
   return {

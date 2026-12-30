@@ -19,6 +19,7 @@ import { dedupeEmployeesByIdentity, employeeIdentityKey } from '@/lib/risk/emplo
 import { isEffectiveDeduction, isArchivedDeduction } from '@/lib/quality-deductions/domain';
 import { isEffectiveHrDeduction } from '@/lib/hr-deductions/domain';
 import { computeAutomationStats } from '@/lib/automation/stats';
+import { computeRisk, levelForScore } from '@/lib/metrics';
 import { resolveEmployeeOrgLabels } from '@/lib/reports/employee-org';
 import { buildOrgIndex } from '@/lib/organization/graph';
 import { resolveReportRequest } from '@/lib/reports/scope';
@@ -306,7 +307,7 @@ describe('§24 follow-ups report (deterministic — REDESIGNED analytical contra
 
   it('summary is deterministic: totals, coverage, resolution metrics', () => {
     const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}));
-    const summary = summarizeFollowUps(rows);
+    const { summary, metricAvailability } = summarizeFollowUps(rows);
     assert.equal(summary.totalCount, 3);
     assert.equal(summary.employees, 2);
     assert.equal(summary.categories, 2);
@@ -315,6 +316,10 @@ describe('§24 follow-ups report (deterministic — REDESIGNED analytical contra
     assert.equal(summary.unmeasuredCount, 2, 'open records are NOT fabricated into durations');
     assert.equal(summary.measurableResolutionPct, 33);
     assert.equal(summary.avgResolutionDays, 2);
+    // §METRIC-DEFINITIONS — values that ARE measurable carry no
+    // availability override (they are plain AVAILABLE numbers).
+    assert.equal(metricAvailability.avgResolutionDays, undefined);
+    assert.equal(metricAvailability.completionRate, undefined);
   });
 
   it('§RESOLUTION — resolved records carry the closedAt − createdAt duration; open records "لم تُحل"', () => {
@@ -330,7 +335,6 @@ describe('§24 follow-ups report (deterministic — REDESIGNED analytical contra
   it('§RISK — per-employee risk comes from the CANONICAL computeRisk (follow-up domain, report scope)', () => {
     const rows = filterFollowUpRecords(records, ORG_EMPLOYEES as never, resolvedForFollowUps({}));
     const risk = buildFollowUpsRiskIndex(rows);
-    const { computeRisk, levelForScore } = (require('@/lib/metrics') as typeof import('@/lib/metrics'));
     // e1: f1 (open) + f2 (resolved) — SAME type twice in scope → the
     // canonical repeated flag fires (factors.ts: 0/1 per identity).
     const e1Input = {

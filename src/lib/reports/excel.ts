@@ -17,7 +17,9 @@
 // ══════════════════════════════════════════════════════════════
 
 import ExcelJS from 'exceljs';
-import type { ReportDefinition, ReportRunResponse, ReportColumnSpec } from './types';
+import type { ReportDefinition, ReportRunResponse, ReportColumnSpec, ReportScopeIdentity } from './types';
+import { reportSubjectLine } from './identity';
+import { resolveCellDisplayValue } from './metric-definitions';
 import { presentStatus } from '@/lib/i18n/presentation';
 import { resolveStoredLabelOrVerbatim } from '@/lib/i18n/dynamic-labels';
 
@@ -35,9 +37,13 @@ function localizeCellValue(
   col: ReportColumnSpec,
   value: unknown,
 ): unknown {
-  if (!col.localize || value === null || value === undefined) return value;
+  // §TECHNICAL-IDENTIFIERS — business presentation first (booleans →
+  // نعم/لا, record refs → "linked", version → "v{n}"), so the export
+  // never carries `true`/`false` or a raw database id.
+  const presented = resolveCellDisplayValue(value, col.present, currentExportLocale);
+  if (!col.localize || presented === null || presented === undefined) return presented;
   const locale = currentExportLocale;
-  const raw = String(value);
+  const raw = String(presented);
   switch (col.localize) {
     case 'system':
       return presentStatus(raw, locale);
@@ -51,11 +57,18 @@ function localizeCellValue(
 /**
  * Render a report response to an XLSX buffer. RTL sheet, Arabic
  * headers from visibleColumns, summary row from availableMetrics.
+ *
+ * §REPORT-IDENTITY (Part 7.2) — when the resolved scope identity is
+ * supplied, an identity banner (subject · department · team · period ·
+ * generation date) renders between the title and the header row, so
+ * the workbook identifies WHO/WHAT it is about — for a single-employee
+ * report the employee name is always in the banner.
  */
 export async function buildReportExcel(
   definition: ReportDefinition,
   response: ReportRunResponse<Record<string, unknown>>,
   locale: 'ar' | 'en' = 'ar',
+  identity?: ReportScopeIdentity | null,
 ): Promise<Buffer> {
   currentExportLocale = locale;
   const workbook = new ExcelJS.Workbook();
@@ -63,10 +76,10 @@ export async function buildReportExcel(
   workbook.created = new Date();
 
   const sheet = workbook.addWorksheet(definition.name, {
-    views: [{ rightToLeft: true, state: 'frozen', ySplit: 4 }],
+    views: [{ rightToLeft: true, state: 'frozen', ySplit: 5 }],
   });
 
-  // ── Title + period banner ──
+  // ── Title + identity + period banner ──
   const columns = definition.visibleColumns;
   const lastColLetter = columnLetter(columns.length);
   sheet.mergeCells(`A1:${lastColLetter}1`);
@@ -77,17 +90,42 @@ export async function buildReportExcel(
   title.alignment = { horizontal: 'center', vertical: 'middle' };
   sheet.getRow(1).height = 32;
 
+  // §REPORT-IDENTITY — subject line (employee name — code / department
+  // / team / selection count), only when the identity carries one.
+  const subject = identity ? reportSubjectLine(identity, locale) : '';
+  const contextParts = identity
+    ? [identity.department, identity.team, identity.company].filter(
+        (p): p is string => !!p && p.trim() !== '',
+      )
+    : [];
+  const identityValue = [
+    subject,
+    contextParts.length > 0 ? contextParts.join(' · ') : '',
+    identity && identity.employeeCount != null && identity.kind !== 'employee'
+      ? (locale === 'en' ? `Employees: ${identity.employeeCount}` : `الموظفون: ${identity.employeeCount}`)
+      : '',
+  ].filter((s) => s.length > 0).join(' — ');
+
   sheet.mergeCells(`A2:${lastColLetter}2`);
-  const periodCell = sheet.getCell('A2');
-  periodCell.value = `الفترة: ${response.meta.period} — تاريخ الإنشاء: ${response.meta.generatedAt}`;
-  periodCell.font = { name: 'Arial', size: 10, color: { argb: '1F4E79' } };
-  periodCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  const identityCell = sheet.getCell('A2');
+  identityCell.value = identityValue.length > 0
+    ? identityValue
+    : (locale === 'en' ? 'Entire company' : 'الشركة بالكامل');
+  identityCell.font = { name: 'Arial', size: 11, bold: true, color: { argb: '1F4E79' } };
+  identityCell.alignment = { horizontal: 'center', vertical: 'middle' };
   sheet.getRow(2).height = 20;
 
-  sheet.getRow(3).height = 6;
+  sheet.mergeCells(`A3:${lastColLetter}3`);
+  const periodCell = sheet.getCell('A3');
+  periodCell.value = `${locale === 'en' ? 'Period' : 'الفترة'}: ${response.meta.period} — ${locale === 'en' ? 'Generated' : 'تاريخ الإنشاء'}: ${response.meta.generatedAt}`;
+  periodCell.font = { name: 'Arial', size: 10, color: { argb: '1F4E79' } };
+  periodCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  sheet.getRow(3).height = 18;
+
+  sheet.getRow(4).height = 6;
 
   // ── Header row ──
-  const headerRow = sheet.getRow(4);
+  const headerRow = sheet.getRow(5);
   headerRow.height = 24;
   columns.forEach((col, idx) => {
     const cell = headerRow.getCell(idx + 1);
@@ -105,7 +143,7 @@ export async function buildReportExcel(
 
   // ── Data rows ──
   response.rows.forEach((row, rowIdx) => {
-    const dataRow = sheet.getRow(rowIdx + 5);
+    const dataRow = sheet.getRow(rowIdx + 6);
     // §10/§11: rows carrying multi-line cells (e.g. deduction reasons)
     // get a taller row so every bullet line stays readable.
     const hasMultiline = columns.some((col) =>
@@ -140,14 +178,20 @@ export async function buildReportExcel(
   });
 
   // ── Summary row (declared metrics only) ──
+  // §METRIC-DEFINITIONS — a metric with no honest value prints
+  // "غير متاح" explicitly, never a fabricated 0.
   const summaryMetrics = definition.availableMetrics.filter((m) => m.metricId in response.summary);
   if (summaryMetrics.length > 0) {
-    const summaryRowNum = response.rows.length + 6;
+    const summaryRowNum = response.rows.length + 7;
     const summaryRow = sheet.getRow(summaryRowNum);
     summaryRow.height = 24;
     summaryMetrics.forEach((metric, idx) => {
       const cell = summaryRow.getCell(idx + 1);
-      cell.value = `${metric.label}: ${response.summary[metric.metricId]}`;
+      const value = response.summary[metric.metricId];
+      const text = value === null || value === undefined
+        ? `${metric.label}: ${locale === 'en' ? 'N/A' : 'غير متاح'}`
+        : `${metric.label}: ${value}`;
+      cell.value = text;
       cell.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFFFFF' } };
       cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: '1F4E79' } };
       cell.alignment = { horizontal: 'center', vertical: 'middle' };

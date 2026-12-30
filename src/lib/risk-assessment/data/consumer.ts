@@ -20,7 +20,7 @@
 
 import { summarizeAssessment } from '../assessment';
 import type { RiskAssessmentSummary } from '../contract';
-import { isFutureMonth, isValidMonthKey } from '../frame';
+import { isFutureMonth, isValidMonthKey, monthKeyOfDate } from '../frame';
 import { RISK_METHODOLOGY_VERSION } from '../methodology.v2';
 import type { AssessmentFrame, AssessmentMode } from '../types';
 import { assessEmployeeScope } from './assess-scope';
@@ -76,6 +76,10 @@ export async function loadConsumerRiskAssessments(options: {
       now: options.now,
       onlyEmployeeIds: ids,
       recordScope: isUnrestrictedScope(options.scope) ? undefined : options.scope.employeeRecordIds,
+      // Lifecycle population (approved §1.3): the current frame assesses
+      // active employees; a retrospective frame assesses everyone the
+      // employment ledger employed within it.
+      populationMode: options.endMonth === monthKeyOfDate(options.now) ? 'current' : 'historical',
     });
     const byEmployeeId = new Map<string, RiskAssessmentSummary>();
     for (const employeeId of ids) {

@@ -49,11 +49,15 @@
 // ══════════════════════════════════════════════════════════════
 
 import { getAll } from '@/lib/db';
-import type { FollowUp } from '@/types';
+import type { EvidenceItem, FollowUp } from '@/types';
 import {
   isActiveFollowUp,
   followUpResolutionMs,
+  isOverdueFollowUp,
+  isResolutionStatus,
 } from '@/lib/metrics/followUpMetrics';
+import { normalizeEvidenceItems } from '@/lib/evidence-items';
+import { formatEvidenceItemsAsText } from '@/lib/evidence/presentation';
 import {
   computeRisk,
   levelForScore,
@@ -62,8 +66,9 @@ import {
 import { getSimpleListLabels } from '@/lib/master-data/simple-lists';
 import { applyEmployeeScope } from '../scope';
 import type { ResolvedReportRequest } from '../scope';
-import { loadEmployeeOrgRefs, employeeMatchesSearch, type EmployeeOrgRef } from '../employee-org';
-import type { ReportDataModeInfo, ReportRunnerResult } from '../types';
+import { loadEmployeeOrgRefs, employeeMatchesSearch, narrowToPopulation, type EmployeeOrgRef } from '../employee-org';
+import type { ReportRunnerContext } from '../registry';
+import type { ReportDataModeInfo, ReportMetricAvailability, ReportRunnerResult } from '../types';
 // ── risk-v2 (docs/RISK-METHODOLOGY.md §11) — carried beside the
 //    legacy follow-up-domain scores. The canonical classification and
 //    pending-verification count describe the CURRENT 3-month frame of
@@ -189,23 +194,57 @@ export interface FollowUpReportRow {
   typeKey: string;
   /** Human-readable category label (§DYNAMIC-LABELS chain). */
   type: string;
+  /** §RECORD-PRESENTATION (Part 5.1) — the SHORT title only. Never the description. */
   subject: string;
-  /** The recorded problem description (detailedDescription). */
+  /** §RECORD-PRESENTATION — the detailed explanation of the incident (detailedDescription). */
   description: string;
-  /** Recorded observations — positive/negative notes, labeled. */
+  /**
+   * §RECORD-PRESENTATION — recorded notes. Kept for existing consumers;
+   * the separated `positiveNotes` / `negativeNotes` fields below are the
+   * source of truth and carry NO baked-in presentation text.
+   */
   observations: string;
+  /** Positive observations exactly as recorded (empty string when none). */
+  positiveNotes: string;
+  /** Negative observations exactly as recorded (empty string when none). */
+  negativeNotes: string;
   /** Raw stored priority key (internal). */
   priorityKey: string;
   /** Human-readable priority label. */
   priority: string;
   /** Internal status key (NOT a printed column). */
   statusKey: string;
+  /** Human-readable status label (Part 5.1 — "Status" is a record field). */
+  statusLabel: string;
   /** §RESOLUTION — exact duration in ms; null = not measurable. */
   resolutionMs: number | null;
   /** §RESOLUTION — floor-days for the table; null = not resolved. */
   resolutionDays: number | null;
   /** §RESOLUTION — humanized duration ("3 أيام") or "لم تُحل". */
   resolutionLabel: string;
+  /**
+   * §RECORD-PRESENTATION (Part 5.1) — Corrective Action: what was done
+   * to resolve the issue (actionTaken), exactly as recorded.
+   */
+  correctiveAction: string;
+  /** §RECORD-PRESENTATION — the recorded root cause (empty when none). */
+  rootCause: string;
+  /**
+   * §RECORD-PRESENTATION — Outcome: the actual result. Derived ONLY
+   * from the record's own resolution state — never invented.
+   */
+  outcome: string;
+  /**
+   * §EVIDENCE-SEPARATION (Part 5.2/5.3) — the COMPLETE canonical evidence
+   * collection of THIS record (legacy evidence/attachments normalized at
+   * read, exactly like the Quality Deductions report). Empty = no
+   * supporting attachments; it does NOT mean the record is undocumented.
+   */
+  evidenceItems: EvidenceItem[];
+  /** True when the record carries at least one supporting attachment. */
+  hasEvidence: boolean;
+  /** §EVIDENCE-SEPARATION — printable numbered text for Excel/print; null when none. */
+  evidence: string | null;
   /** §RISK — canonical computeRisk over THIS row's employee, follow-up-domain, report scope. */
   riskScore: number;
   /** Canonical risk-level label (Arabic, RISK_LEVEL_BANDS). */
@@ -241,6 +280,20 @@ function composeObservations(rec: FollowUp): string {
   if (positive) parts.push(`إيجابيات: ${positive}`);
   if (negative) parts.push(`ملاحظات: ${negative}`);
   return parts.join('\n');
+}
+
+/**
+ * §RECORD-PRESENTATION (Part 5.1) — Outcome. Stated ONLY from what the
+ * record itself says: a resolved/closed record has an outcome, an
+ * active one is still open, a cancelled one was withdrawn. Never a
+ * fabricated "resolved" for a record that is merely old.
+ */
+export function followUpOutcomeLabel(status: string | null | undefined, resolutionMs: number | null): string {
+  if (status === 'cancelled') return 'أُلغيت';
+  if (isResolutionStatus(status)) {
+    return resolutionMs !== null ? `تم الحل خلال ${followUpResolutionLabel(resolutionMs)}` : 'تم الحل';
+  }
+  return 'قيد المعالجة';
 }
 
 /**
@@ -319,6 +372,10 @@ export function filterFollowUpRecords(
     if (typeFilter && rec.followUpType !== typeFilter) continue;
 
     const ms = followUpResolutionMs(rec);
+    // §EVIDENCE-SEPARATION — normalize ONCE through the canonical
+    // adapter (same path as Quality Deductions): the complete collection
+    // for screen surfaces + printable text for Excel/print cells.
+    const evidenceItems = normalizeEvidenceItems(rec, 'followup');
     base.push({
       id: rec.id,
       employeeId: rec.employeeId,
@@ -328,15 +385,26 @@ export function filterFollowUpRecords(
       date: rec.date,
       typeKey: rec.followUpType,
       type: followUpTypeLabelFromLabels(rec.followUpType, typeLabels),
-      subject: typeof rec.subject === 'string' ? rec.subject : '',
-      description: typeof rec.detailedDescription === 'string' ? rec.detailedDescription : '',
+      // §RECORD-PRESENTATION — subject / description / notes are FOUR
+      // separate stored fields; none is copied into another.
+      subject: typeof rec.subject === 'string' ? rec.subject.trim() : '',
+      description: typeof rec.detailedDescription === 'string' ? rec.detailedDescription.trim() : '',
       observations: composeObservations(rec),
+      positiveNotes: typeof rec.positiveNotes === 'string' ? rec.positiveNotes.trim() : '',
+      negativeNotes: typeof rec.negativeNotes === 'string' ? rec.negativeNotes.trim() : '',
       priorityKey: rec.priorityLevel ?? 'low',
       priority: followUpPriorityLabel(rec.priorityLevel),
       statusKey: rec.status ?? '',
+      statusLabel: followUpStatusLabel(rec.status),
       resolutionMs: ms,
       resolutionDays: ms === null ? null : Math.floor(ms / 86_400_000),
       resolutionLabel: followUpResolutionLabel(ms),
+      correctiveAction: typeof rec.actionTaken === 'string' ? rec.actionTaken.trim() : '',
+      rootCause: typeof rec.rootCause === 'string' ? rec.rootCause.trim() : '',
+      outcome: followUpOutcomeLabel(rec.status, ms),
+      evidenceItems,
+      hasEvidence: evidenceItems.length > 0,
+      evidence: formatEvidenceItemsAsText(evidenceItems) || null,
     });
   }
 
@@ -357,30 +425,80 @@ export function filterFollowUpRecords(
   });
 }
 
-/** Summary metric keys — exactly the declared availableMetrics ids. */
+/**
+ * Summary metric keys — exactly the declared availableMetrics ids.
+ *
+ * §METRIC-DEFINITIONS (Part 3.3/3.4) — a metric with no honest value
+ * is OMITTED and declared in `metricAvailability`; it is never written
+ * as 0. So an average over zero measurable records reports
+ * NOT_MEASURABLE, and a rate over zero records reports NOT_MEASURABLE —
+ * distinct from a real calculated zero.
+ */
+export interface FollowUpsSummary {
+  summary: Record<string, number>;
+  metricAvailability: Partial<Record<string, ReportMetricAvailability>>;
+}
+
 export function summarizeFollowUps(
   rows: ReadonlyArray<FollowUpReportRow>,
-): Record<string, number> {
+  dueDates: ReadonlyMap<string, string | null> = new Map(),
+  now: Date = new Date(),
+): FollowUpsSummary {
   const total = rows.length;
   const employees = new Set(rows.map((r) => r.employeeId)).size;
   const departments = new Set(rows.map((r) => r.department).filter((d): d is string => !!d)).size;
   const categories = new Set(rows.map((r) => r.typeKey)).size;
   const measurable = rows.filter((r) => r.resolutionMs !== null);
-  const avgDays = measurable.length > 0
-    ? Math.round(
-        (measurable.reduce((s, r) => s + resolutionDaysFractional(r.resolutionMs!), 0) / measurable.length) * 10,
-      ) / 10
-    : 0;
-  return {
+  // §3.4 — every count uses the canonical predicates over the SAME
+  // rows (one employee attribution: the row's employeeId).
+  const open = rows.filter((r) => isActiveFollowUp({ status: r.statusKey })).length;
+  const closed = rows.filter((r) => isResolutionStatus(r.statusKey)).length;
+  const cancelled = rows.filter((r) => r.statusKey === 'cancelled').length;
+  const overdue = rows.filter((r) =>
+    isOverdueFollowUp({ status: r.statusKey, nextFollowUpDate: dueDates.get(r.id) ?? null }, now),
+  ).length;
+  const nonCancelled = total - cancelled;
+
+  const summary: Record<string, number> = {
     totalCount: total,
+    openCount: open,
+    closedCount: closed,
+    overdueCount: overdue,
     employees,
     departments,
     categories,
     measurableResolutions: measurable.length,
     unmeasuredCount: total - measurable.length,
-    measurableResolutionPct: total > 0 ? Math.round((measurable.length / total) * 100) : 0,
-    avgResolutionDays: avgDays,
   };
+
+  const metricAvailability: Partial<Record<string, ReportMetricAvailability>> = {};
+
+  // Rate over zero records is NOT 0% — it is not measurable.
+  if (nonCancelled > 0) {
+    summary.completionRate = Math.round((closed / nonCancelled) * 1000) / 10;
+  } else {
+    metricAvailability.completionRate = 'NOT_MEASURABLE';
+  }
+  if (total > 0) {
+    summary.measurableResolutionPct = Math.round((measurable.length / total) * 100);
+  } else {
+    metricAvailability.measurableResolutionPct = 'NOT_MEASURABLE';
+  }
+  // Average over zero measurable records is NOT 0 days.
+  if (measurable.length > 0) {
+    summary.avgResolutionDays = Math.round(
+      (measurable.reduce((s, r) => s + resolutionDaysFractional(r.resolutionMs!), 0) / measurable.length) * 10,
+    ) / 10;
+  } else {
+    metricAvailability.avgResolutionDays = 'NOT_MEASURABLE';
+  }
+
+  return { summary, metricAvailability };
+}
+
+/** Internal (non-printed) due-date index for the canonical overdue predicate. */
+export function followUpDueDates(records: ReadonlyArray<FollowUp>): Map<string, string | null> {
+  return new Map(records.map((r) => [r.id, r.nextFollowUpDate ?? null]));
 }
 
 /** One report row per EMPLOYEE — the aggregated analytical view. */
@@ -497,6 +615,38 @@ export interface FollowUpsInsight {
   message: string;
 }
 
+/**
+ * §REPORT-ANALYTICS (Part 10.4) — one management-attention priority.
+ * Deterministic arithmetic over the report's own rows; `recordIds`
+ * link the finding to its source records (evidence-linked, capped —
+ * the count is shown when more exist). NO causation claims.
+ */
+export interface FollowUpsAttentionItem {
+  severity: 'info' | 'warning' | 'critical';
+  title: string;
+  detail: string;
+  /** Source record ids behind this finding (up to 12; count shown when more). */
+  recordIds: string[];
+}
+
+/**
+ * §REPORT-ANALYTICS (Part 10.3) — corrective-action outcome CONTEXT.
+ * Counts only — the block never claims the action CAUSED the outcome
+ * (correlation ≠ causation, Part 10.3). Null when no record in scope
+ * carries a corrective action (absent, never zero-filled).
+ */
+export interface FollowUpsCorrectiveActionsBlock {
+  /** Records in scope that record an action taken. */
+  recordsWithAction: number;
+  /** Of those: resolved/closed. */
+  resolvedWithAction: number;
+  /** Of those: still active. */
+  openWithAction: number;
+  /** Records WITHOUT a recorded action (context for the above). */
+  recordsWithoutAction: number;
+  note: string;
+}
+
 // ─────────────────────────────────────────────────────────────
 //  risk-v2 block (§11) — the canonical classification of the report's
 //  own population, carried BESIDE the legacy follow-up-domain scores.
@@ -580,6 +730,10 @@ export interface FollowUpsReportAnalytics {
   resolutionByCategory: FollowUpsResolutionByGroupRow[];
   resolutionByDepartment: FollowUpsResolutionByGroupRow[];
   insights: FollowUpsInsight[];
+  /** §REPORT-ANALYTICS — the prioritized attention list (may be empty). */
+  managementAttention: FollowUpsAttentionItem[];
+  /** §REPORT-ANALYTICS — corrective-action outcome context (null when none carry an action). */
+  correctiveActions: FollowUpsCorrectiveActionsBlock | null;
 }
 
 function median(values: number[]): number | null {
@@ -601,6 +755,8 @@ export function buildFollowUpsAnalytics(
   resolved: ResolvedReportRequest,
   riskAssessment: FollowUpsRiskAssessmentBlock | null = null,
   riskAuthority: RiskConsumerAuthority = RISK_CONSUMER_AUTHORITY,
+  dueDates: ReadonlyMap<string, string | null> = new Map(),
+  now: Date = new Date(),
 ): FollowUpsReportAnalytics {
   const total = rows.length;
 
@@ -752,6 +908,85 @@ export function buildFollowUpsAnalytics(
     });
   }
 
+  // ── §REPORT-ANALYTICS (Part 10.4) — management attention ──
+  // A short, prioritized, EVIDENCE-LINKED list built by arithmetic on
+  // the same rows; every item carries its own record ids and numbers.
+  // Rules are ordered by operational urgency; at most four items.
+  const managementAttention: FollowUpsAttentionItem[] = [];
+  const idsOf = (picked: FollowUpReportRow[]): string[] => picked.map((r) => r.id);
+  const cap = (picked: FollowUpReportRow[]): string[] => idsOf(picked).slice(0, 12);
+
+  // 1. Overdue — active records past their own next-follow-up date.
+  const overdueRows = rows.filter((r) =>
+    isOverdueFollowUp({ status: r.statusKey, nextFollowUpDate: dueDates.get(r.id) ?? null }, now));
+  if (overdueRows.length > 0) {
+    managementAttention.push({
+      severity: 'critical',
+      title: 'متابعات متأخرة',
+      detail: `${overdueRows.length} ${overdueRows.length === 1 ? 'سجل' : 'سجلات'} تجاوز موعد المتابعة التالية وما زال نشطاً — تحتاج معالجة فورية.`,
+      recordIds: cap(overdueRows),
+    });
+  }
+
+  // 2. Open high/critical priority.
+  const highOpen = rows.filter(
+    (r) => (r.priorityKey === 'high' || r.priorityKey === 'critical') && isActiveFollowUp({ status: r.statusKey }),
+  );
+  if (highOpen.length > 0) {
+    managementAttention.push({
+      severity: highOpen.some((r) => r.priorityKey === 'critical') ? 'critical' : 'warning',
+      title: 'أولويات عالية مفتوحة',
+      detail: `${highOpen.length} ${highOpen.length === 1 ? 'سجل' : 'سجلات'} بأولوية عالية/حرجة ما زالت قيد المعالجة.`,
+      recordIds: cap(highOpen),
+    });
+  }
+
+  // 3. Repeated patterns — employees with a recurring category; the
+  //    finding lists THAT employee-category pairs' records (no double
+  //    counting: each record appears once even under multiple rules).
+  const repeatedEmployees = new Set(groups.filter((g) => g.repeatedIssues > 0).map((g) => g.employeeId));
+  if (repeatedEmployees.size > 0) {
+    const repeatedRows = rows.filter((r) => repeatedEmployees.has(r.employeeId));
+    managementAttention.push({
+      severity: 'warning',
+      title: 'أنماط متكررة',
+      detail: `${repeatedEmployees.size} ${repeatedEmployees.size === 1 ? 'موظف لديه' : 'موظفين لديهم'} فئة تكررت لديهم داخل الفترة (${repeatedRows.length} سجل) — التركيز على النمط يعالج المجموعة.`,
+      recordIds: cap(repeatedRows),
+    });
+  }
+
+  // 4. Slow measurable categories — a category resolving at ≥ 2× the
+  //    overall average (measurable rows only, ≥ 3 measurable records).
+  if (avgResolutionDays !== null) {
+    const slowest = resolutionByCategory.find(
+      (c) => c.measurable >= 3 && c.avgDays !== null && c.avgDays >= avgResolutionDays * 2,
+    );
+    if (slowest) {
+      const slowRows = rows.filter((r) => r.type === slowest.group && r.resolutionMs !== null);
+      managementAttention.push({
+        severity: 'warning',
+        title: 'فئة بطيئة الحل',
+        detail: `فئة «${slowest.group}» تُحل في متوسط ${slowest.avgDays} يوم مقابل ${avgResolutionDays} يوم عاماً (${slowest.measurable} حالة مقيسة).`,
+        recordIds: cap(slowRows),
+      });
+    }
+  }
+
+  // ── §REPORT-ANALYTICS (Part 10.3) — corrective-action outcome CONTEXT ──
+  // Counts only. The note says explicitly that the counts do NOT claim
+  // the action caused the outcome (correlation ≠ causation; attribution
+  // stays with each record's own workflow).
+  const withAction = rows.filter((r) => r.correctiveAction !== '');
+  const correctiveActions: FollowUpsCorrectiveActionsBlock | null = withAction.length > 0
+    ? {
+        recordsWithAction: withAction.length,
+        resolvedWithAction: withAction.filter((r) => isResolutionStatus(r.statusKey)).length,
+        openWithAction: withAction.filter((r) => isActiveFollowUp({ status: r.statusKey })).length,
+        recordsWithoutAction: total - withAction.length,
+        note: 'الأعداد سياق إداري فقط — لا تدعي أن الإجراء هو سبب الحل أو استمرار المشكلة؛ الإسناد الفعلي يبقى في سجل كل حالة.',
+      }
+    : null;
+
   const analytics: FollowUpsReportAnalytics = {
     scopeNote: 'درجة المخاطر هنا = مخاطر المتابعات المحسوبة بالمحرك القانوني (computeRisk) من مدخلات المتابعات ضمن نطاق هذا التقرير فقط — وليست درجة المخاطر الإجمالية لمركز المخاطر.',
     riskAssessment,
@@ -773,6 +1008,8 @@ export function buildFollowUpsAnalytics(
     resolutionByCategory,
     resolutionByDepartment,
     insights,
+    managementAttention,
+    correctiveActions,
   };
 
   // §11 — the scope note is REWRITTEN only under the risk-v2 authority;
@@ -796,15 +1033,24 @@ export function buildFollowUpsAnalytics(
 /** Flat report orchestrator. */
 export async function runFollowUpsReport(
   resolved: ResolvedReportRequest,
+  population?: ReportRunnerContext['population'],
 ): Promise<ReportRunnerResult<FollowUpReportRow>> {
-  const [records, employees, typeLabels] = await Promise.all([
+  const [records, allEmployees, typeLabels] = await Promise.all([
     getAll<FollowUp>(FOLLOW_UPS_SOURCE),
     loadEmployeeOrgRefs(),
     getSimpleListLabels('followUpTypes').catch(() => undefined as unknown as Record<string, string>),
   ]);
+  // §4E — the resolved population gates the employee list BEFORE the
+  // request's own selection narrows it (one population for rows,
+  // aggregates and exports).
+  const employees = narrowToPopulation(allEmployees, population);
   const rows = filterFollowUpRecords(records, employees, resolved, typeLabels);
   const groups = groupFollowUpsByEmployee(rows);
-  const summary = summarizeFollowUps(rows);
+  // §METRIC-DEFINITIONS — due dates come from the SAME record set the
+  // rows were built from, so the canonical overdue predicate sees exactly
+  // the scoped rows (no record outside the population can contribute).
+  const summarized = summarizeFollowUps(rows, followUpDueDates(records));
+  const summary = summarized.summary;
 
   // ── risk-v2 (§11) — the canonical classification of the report's own
   //    population (the people in the rows), in ONE engine pass. The
@@ -825,22 +1071,38 @@ export async function runFollowUpsReport(
       )
     : null;
 
-  const analytics = buildFollowUpsAnalytics(rows, groups, resolved, riskAssessment);
+  const analytics = buildFollowUpsAnalytics(rows, groups, resolved, riskAssessment, RISK_CONSUMER_AUTHORITY, followUpDueDates(records));
   const dataMode: ReportDataModeInfo = {
     dataMode: 'live',
     scopeLabel: resolved.period.label,
     source: FOLLOW_UPS_SOURCE,
   };
-  return { rows, summary, hasData: rows.length > 0, dataMode, analytics: analytics as unknown as Record<string, unknown> };
+  return {
+    rows,
+    summary,
+    metricAvailability: summarized.metricAvailability,
+    hasData: rows.length > 0,
+    dataMode,
+    analytics: analytics as unknown as Record<string, unknown>,
+  };
 }
 
 /** Per-employee report orchestrator — consumes the SAME flat rows. */
 export async function runFollowUpsEmployeeReport(
   resolved: ResolvedReportRequest,
+  population?: ReportRunnerContext['population'],
 ): Promise<ReportRunnerResult<FollowUpEmployeeReportRow>> {
-  const flat = await runFollowUpsReport(resolved);
+  const flat = await runFollowUpsReport(resolved, population);
   const groups = groupFollowUpsByEmployee(flat.rows);
-  const summary = summarizeFollowUps(flat.rows);
-  summary.employees = groups.length;
-  return { rows: groups, summary, hasData: groups.length > 0, dataMode: flat.dataMode, analytics: flat.analytics };
+  // The per-employee view's "employees" metric is the number of ROWS
+  // (one per employee with records) — every other metric is inherited
+  // verbatim from the flat summary, including its availability states.
+  return {
+    rows: groups,
+    summary: { ...flat.summary, employees: groups.length },
+    metricAvailability: flat.metricAvailability,
+    hasData: groups.length > 0,
+    dataMode: flat.dataMode,
+    analytics: flat.analytics,
+  };
 }

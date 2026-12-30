@@ -93,6 +93,12 @@ export interface ProjectedAssessment {
   recommendations: string[];
   /** Viewer-level constant — permissions only, never data. */
   restrictedSources: RiskSource[];
+  /**
+   * Systematic-coverage facts (§7.2) for the dimension display (§1.1).
+   * The KPI half is masked when the viewer may not see performance —
+   * a restricted viewer's display degrades honestly, it never leaks.
+   */
+  coverage: { attendance: boolean; kpi: boolean };
 }
 
 export interface ProjectionOptions {
@@ -189,6 +195,7 @@ export function projectAssessment(
     correctiveEffectiveness,
     recommendations,
     restrictedSources,
+    coverage: { attendance: assessment.coverage.attendance, kpi: kpiVisible ? assessment.coverage.kpi : false },
   };
 }
 

@@ -78,6 +78,25 @@ export interface PrintReportModel {
   footerNote?: string;
 }
 
+/**
+ * §REPORT-IDENTITY (Part 7.3) — the ONE composition of the browser
+ * print/PDF title: report name — subject — period. Chrome's "Save as
+ * PDF" uses document.title as the suggested filename, so this is what
+ * makes the downloaded PDF carry a descriptive name. Consumed by the
+ * BrowserTitleController (so the title observer never fights the
+ * print overlay) — never set ad-hoc by individual hosts.
+ */
+export function printDocumentTitleOf(model: PrintReportModel): string {
+  const parts = [
+    model.title,
+    model.identity?.name ?? model.subject,
+    model.period,
+  ]
+    .map((s) => (typeof s === 'string' ? s.trim() : ''))
+    .filter((s) => s.length > 0);
+  return `${parts.join(' - ')} | QNALYS`;
+}
+
 interface PrintReportState {
   report: PrintReportModel | null;
   openPrintReport: (report: PrintReportModel) => void;

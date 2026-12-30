@@ -19,7 +19,7 @@
 // ══════════════════════════════════════════════════════════════
 
 import React, { useMemo, useState } from 'react';
-import { BarChart3, ChevronDown, ChevronLeft, Download, FileSpreadsheet, Loader2, Printer, RotateCcw, Search } from 'lucide-react';
+import { BarChart3, ChevronDown, ChevronLeft, Download, FileSpreadsheet, Loader2, Printer, RotateCcw, Search, Users } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -40,9 +40,13 @@ import { translateUIText } from '@/lib/i18n/ui-text';
 import { formatNumber, formatDateTime, formatMonthKey } from '@/lib/i18n/format';
 import { usePageState } from '@/hooks/use-page-state';
 import { useReportDefinition, useReportFilterOptions, useReportRun } from '@/hooks/use-report-queries';
+import { ReportBuilderDialog } from './ReportBuilderDialog';
 import type { ReportColumnSpec, ReportRunRequest } from '@/lib/reports/types';
 import { openPrintReport } from '@/components/print/print-report-store';
+import type { PrintReportIdentity } from '@/components/print/print-report-store';
 import { tableToPrintModel } from '@/components/print/print-adapters';
+import { fileNameFromDisposition } from '@/lib/reports/identity';
+import { resolveCellDisplayValue } from '@/lib/reports/metric-definitions';
 
 type Row = Record<string, unknown>;
 
@@ -117,26 +121,37 @@ export function ReportSummaryCards({
   metrics, summary,
 }: {
   metrics: ReadonlyArray<{ metricId: string; label: string; unit?: string }>;
-  summary: Record<string, number>;
+  /** §METRIC-DEFINITIONS — null = no honest value this run (never a fake 0). */
+  summary: Record<string, number | null>;
 }) {
   const { locale } = useLanguage();
   const visible = metrics.filter((m) => m.metricId in summary);
   if (visible.length === 0) return null;
   return (
     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-      {visible.map((m) => (
-        <div key={m.metricId} className="rounded-xl border border-slate-700/50 bg-slate-900/40 p-3">
-          <div className="text-[11px] text-slate-400 truncate"><T>{m.label}</T></div>
-          {/* §I18N-BOUNDARY — the value is application-generated data:
-              locale-formatted (never translated), protected from any
-              ancestor UI zone. */}
-          <div data-i18n="false" className="text-lg font-bold text-slate-100 mt-1 tabular-nums">
-            {formatNumber(summary[m.metricId], { locale })}
-            {m.unit === 'EGP' ? <span className="text-xs font-normal text-slate-400 mr-1"><T>ج.م</T></span> : null}
-            {m.unit === 'days' ? <span className="text-xs font-normal text-slate-400 mr-1"><T>يوم</T></span> : null}
+      {visible.map((m) => {
+        const value = summary[m.metricId];
+        return (
+          <div key={m.metricId} className="rounded-xl border border-slate-700/50 bg-slate-900/40 p-3">
+            <div className="text-[11px] text-slate-400 truncate"><T>{m.label}</T></div>
+            {/* §I18N-BOUNDARY — the value is application-generated data:
+                locale-formatted (never translated), protected from any
+                ancestor UI zone. null renders as an explicit
+                "غير متاح" (unavailable) — never as zero (Part 3.3). */}
+            {value === null || value === undefined ? (
+              <div data-i18n="false" className="text-lg font-bold text-slate-500 mt-1">
+                {translateUIText('غير متاح', locale)}
+              </div>
+            ) : (
+              <div data-i18n="false" className="text-lg font-bold text-slate-100 mt-1 tabular-nums">
+                {formatNumber(value, { locale })}
+                {m.unit === 'EGP' ? <span className="text-xs font-normal text-slate-400 mr-1"><T>ج.م</T></span> : null}
+                {m.unit === 'days' ? <span className="text-xs font-normal text-slate-400 mr-1"><T>يوم</T></span> : null}
+              </div>
+            )}
           </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -207,9 +222,13 @@ export function ReportTable({
                         className={`text-slate-200 text-xs text-right ${isTriggerColumn(col.key) ? 'cursor-pointer select-none' : ''} ${typeof row[col.key] === 'string' && (row[col.key] as string).includes('\n') ? 'whitespace-pre-line leading-relaxed align-top' : 'whitespace-nowrap'}`}
                         {...(isTriggerColumn(col.key) ? { 'aria-expanded': isExpanded } : {})}
                       >
+                        {/* §TECHNICAL-IDENTIFIERS — the `present` hint is
+                            applied on the generic path too: booleans print
+                            نعم/لا, record refs print "linked" — never the
+                            raw machine value (Part 6). */}
                         {renderCell
-                          ? (renderCell(col, row) ?? formatCell(row[col.key], locale))
-                          : formatCell(row[col.key], locale)}
+                          ? (renderCell(col, row) ?? formatCell(resolveCellDisplayValue(row[col.key], col.present), locale))
+                          : formatCell(resolveCellDisplayValue(row[col.key], col.present), locale)}
                       </TableCell>
                     ))}
                   </TableRow>
@@ -278,6 +297,10 @@ export function ReportView({ reportId, renderCell, renderExpanded, expandTrigger
     toDate: string;
     useDateRange: boolean;
     employeeId: string;
+    /** §4 — the Report Builder's individually selected employees. */
+    employeeIds: string[];
+    /** §1.2/§5 — include 'not_subject' employees (server revalidates the permission). */
+    includeNotSubject: boolean;
     department: string;
     team: string;
     search: string;
@@ -293,6 +316,8 @@ export function ReportView({ reportId, renderCell, renderExpanded, expandTrigger
       toDate: '',
       useDateRange: false,
       employeeId: '',
+      employeeIds: [],
+      includeNotSubject: false,
       department: '',
       team: '',
       search: '',
@@ -306,6 +331,9 @@ export function ReportView({ reportId, renderCell, renderExpanded, expandTrigger
 
   // Transient export state — never persisted (§8 transient UI state).
   const [exporting, setExporting] = useState(false);
+  // §4B — the pre-print configuration dialog (population preview +
+  // selection review) feeding the SAME persisted filter state.
+  const [builderOpen, setBuilderOpen] = useState(false);
 
   const hasFilter = (key: string) => !!definition?.allowedFilters.some((f) => f.key === key);
 
@@ -319,6 +347,10 @@ export function ReportView({ reportId, renderCell, renderExpanded, expandTrigger
       base.monthKey = filters.monthKey;
     }
     if (filters.employeeId) base.employeeId = filters.employeeId;
+    // §4 — the Report Builder's selection: multiple beats 'all' in the
+    // scope resolver, so a non-empty selection IS the scope.
+    if (filters.employeeIds.length > 0 && hasFilter('employeeIds')) base.employeeIds = filters.employeeIds;
+    if (filters.includeNotSubject) base.includeNotSubject = true;
     if (filters.department.trim() && hasFilter('department')) base.department = filters.department.trim();
     if (filters.team.trim() && hasFilter('team')) base.team = filters.team.trim();
     if (filters.search.trim() && hasFilter('search')) base.search = filters.search.trim();
@@ -346,7 +378,11 @@ export function ReportView({ reportId, renderCell, renderExpanded, expandTrigger
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `${definition?.reportId ?? 'report'}_${Date.now()}.xlsx`;
+        // §REPORT-IDENTITY (Part 7.1) — the server resolved the
+        // descriptive Arabic filename ("report - subject - period");
+        // the RFC 5987 filename* parameter is authoritative.
+        a.download = fileNameFromDisposition(res.headers.get('Content-Disposition'))
+          ?? `${definition?.name ?? 'report'}.xlsx`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -373,14 +409,50 @@ export function ReportView({ reportId, renderCell, renderExpanded, expandTrigger
       // through to the default columns-only model below.
     }
     const columns = definition.visibleColumns;
+    // §REPORT-IDENTITY (Part 7.2) — the resolved scope identity drives
+    // the printed header. A SINGLE employee is the document subject
+    // (name + code + org context in the identity block); a group run
+    // shows the named scope + employee count in the subject line —
+    // never an arbitrary employee name. The server resolved the
+    // identity; the client never re-derives the subject.
+    const identity = (response as { scope?: { identity?: PrintReportIdentity & { single?: boolean; employeeCount?: number } } }).scope?.identity;
+    const subjectLine = identity
+      ? [
+          identity.name,
+          identity.employeeCount != null && !identity.single
+            ? (locale === 'en' ? `Employees: ${identity.employeeCount}` : `عدد الموظفين: ${identity.employeeCount}`)
+            : null,
+        ].filter((s): s is string => !!s && s.trim() !== '').join(' — ')
+      : definition.description;
+    // 6 - the printed page identifies the population the rows were
+    // computed over (the SAME numbers the pre-print summary showed):
+    // selected scope, resolved population, exclusions, coverage.
+    const populationScope = (response as { scope?: { population?: { mode: string; total: number; eligible: number; excludedByLifecycle: number; excludedByClassification: number; uncertain: number } } }).scope?.population;
+    const populationNote = populationScope
+      ? (locale === 'en'
+        ? `Population: ${populationScope.eligible} of ${populationScope.total} (${populationScope.mode === 'current' ? 'current workforce' : 'employment-period based'}) - excluded: ${populationScope.excludedByLifecycle} lifecycle, ${populationScope.excludedByClassification} classification${populationScope.uncertain > 0 ? `; ${populationScope.uncertain} with undocumented employment dates` : ''}.`
+        : `المجتمع: ${populationScope.eligible} من ${populationScope.total} (${populationScope.mode === 'current' ? 'القوى العاملة الحالية' : 'حسب فترة التوظيف'}) - المستبعدون: ${populationScope.excludedByLifecycle} دورة حياة، ${populationScope.excludedByClassification} تصنيف تقييم${populationScope.uncertain > 0 ? `؛ ${populationScope.uncertain} بتاريخ توظيف غير محدد` : ''}.`)
+      : undefined;
     openPrintReport(tableToPrintModel({
       title: definition.name,
-      subject: definition.description,
+      identity: identity?.single
+        ? {
+            name: identity.name,
+            code: identity.code,
+            department: identity.department,
+            team: identity.team,
+            ...(identity.position ? { position: identity.position } : {}),
+          }
+        : undefined,
+      subject: subjectLine || definition.description,
       period: response.meta?.period,
+      footerNote: populationNote,
       columns: columns.map((c) => c.label),
       rows: (response.rows as Row[]).map((row) =>
         columns.map((c) => {
-          const v = row[c.key];
+          // §TECHNICAL-IDENTIFIERS — the print cells pass through the
+          // SAME presentation resolver as the screen and Excel (Part 6).
+          const v = resolveCellDisplayValue(row[c.key], c.present, locale);
           return v === null || v === undefined || v === '' ? '—' : typeof v === 'number' ? formatNumber(v, { locale }) : String(v);
         }),
       ),
@@ -510,6 +582,26 @@ export function ReportView({ reportId, renderCell, renderExpanded, expandTrigger
                 allOptionLabel={translateUIText('كل الموظفين', locale)}
                 allowClear
               />
+            </div>
+          )}
+
+          {/* §4B — the Report Builder: pre-print configuration with the
+              server-resolved population preview. The composed selection
+              feeds the SAME request the reactive run uses. */}
+          {hasFilter('employeeIds') && (
+            <div className="min-w-40">
+              <label className="block text-[11px] text-slate-400 mb-1"><T>اختيار الموظفين</T></label>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setBuilderOpen(true)}
+                className="w-full h-9 justify-center border-brand-500/30 text-brand-300 hover:bg-brand-500/10 text-xs"
+              >
+                <Users className="size-3.5 ml-1" />
+                {filters.employeeIds.length > 0
+                  ? `${translateUIText('مختارون', locale)}: ${formatNumber(filters.employeeIds.length, { locale })}`
+                  : <T>إعداد التقرير…</T>}
+              </Button>
             </div>
           )}
 
@@ -643,6 +735,30 @@ export function ReportView({ reportId, renderCell, renderExpanded, expandTrigger
           <Download className="size-3" />
           <T>تصدير Excel يتطلب صلاحية تصدير التقارير</T>
         </div>
+      )}
+
+      {/* §4B — the pre-print configuration dialog (population preview +
+          selection review). Confirming writes the selection into the
+          persisted filter state; the reactive run uses the SAME request. */}
+      {definition && (
+        <ReportBuilderDialog
+          definition={definition as never}
+          open={builderOpen}
+          onOpenChange={setBuilderOpen}
+          onConfirm={(request) => {
+            const ids = Array.isArray(request.employeeIds) ? request.employeeIds : [];
+            setFilters((prev) => ({
+              ...prev,
+              employeeIds: ids,
+              includeNotSubject: request.includeNotSubject === true,
+              // Scope-mode fields ride along so the request composition
+              // stays in ONE place (the reactive request builder).
+              department: typeof request.department === 'string' ? request.department : '',
+              team: typeof request.team === 'string' ? request.team : '',
+              employeeId: '',
+            }));
+          }}
+        />
       )}
     </div>
   );

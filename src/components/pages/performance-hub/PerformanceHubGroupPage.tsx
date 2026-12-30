@@ -33,7 +33,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
-import { useEmployees, useOrgNodesForAssignment } from '@/hooks/use-queries';
+import { useCurrentEmployees, useOrgNodesForAssignment } from '@/hooks/use-queries';
 import { useMonthSnapshots, usePerformanceGroupReport, usePerformanceHub } from '@/hooks/use-kpi-queries';
 import { KpiEntityMultiSelect } from '../quality-kpi/kpi-reports/KpiEntityMultiSelect';
 import { orgNodeTypeLabel } from '@/lib/organization/types';
@@ -170,7 +170,7 @@ function GroupBody() {
       ? activeEmployeeId
       : selection.employeeIds[0] ?? null;
 
-  const employeesQuery = useEmployees();
+  const employeesQuery = useCurrentEmployees();
   const snapshotsQuery = useMonthSnapshots();
   const totalSelected = selection.employeeIds.length + selection.orgNodeIds.length;
   // §CUSTOM-SELECTION — org-tree node options (teams/departments/

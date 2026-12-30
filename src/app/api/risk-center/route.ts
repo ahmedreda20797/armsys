@@ -21,6 +21,19 @@ import { buildRiskFactors, thirtyDaysAgoKey, type RiskFactorRecords } from '@/li
 //    failure degrades to an explicit `available:false` envelope — the
 //    v1 fields are still returned (missing ≠ zero). ──
 import { assessEmployeeScope } from '@/lib/risk-assessment/data/assess-scope';
+import { monthKeyOfDate } from '@/lib/risk-assessment/frame';
+// Server-only loaders are imported directly — never through the
+// organization barrel (which client bundles also import).
+import {
+  resolvePopulationFromDb,
+  monthRangeOf,
+} from '@/lib/organization/population-server';
+import { resolvePopulation } from '@/lib/organization';
+import type { PresentationLabels } from '@/lib/risk-assessment/presentation';
+import { getSimpleListLabels } from '@/lib/master-data/simple-lists';
+import { getAll, TTL } from '@/lib/db';
+import { OBSERVATION_CATEGORIES_TABLE } from '@/lib/observation-categories';
+import type { ObservationCategory } from '@/types/quality-kpi';
 import {
   projectOrganizationalRisk,
   resolveFrameEndMonth,
@@ -126,7 +139,28 @@ export async function GET(request: NextRequest) {
       riskOrgIndex,
       filterEmployeesInScope(batch.get('employees') || [], scopeCtx),
     );
-    const identityIndex = dedupeEmployeesByIdentity(scopedEmployees);
+
+    // ── Lifecycle population (approved §1.3) — WHO belongs in THIS view ──
+    // Current view (no month, or the current month): ACTIVE employees
+    // only — an archived employee immediately disappears from the Risk
+    // Center, its counts and its department analysis. A PAST month
+    // view: everyone the employment ledger employed during that month
+    // (archive-month inclusion; legacy rows without a reliable date are
+    // included and disclosed as uncertain — never invented).
+    const monthScoped = monthKey !== null;
+    const now = new Date();
+    const currentMonthKey = monthKeyOfDate(now);
+    const populationMode: 'current' | 'historical' =
+      monthScoped && monthKey !== currentMonthKey ? 'historical' : 'current';
+    const lifecyclePopulation = populationMode === 'historical'
+      ? await resolvePopulationFromDb(scopedEmployees, {
+          mode: 'historical',
+          period: monthRangeOf(monthKey!) ?? undefined,
+        })
+      : resolvePopulation(scopedEmployees, new Map(), { mode: 'current' });
+    const populationEmployees = lifecyclePopulation.eligible;
+
+    const identityIndex = dedupeEmployeesByIdentity(populationEmployees);
     const employees = identityIndex.primaries;
     const idKey = (recordId: string | null | undefined) =>
       recordId ? identityIndex.identityOf(recordId) ?? employeeIdentityKey({ code: null, name: recordId }) : null;
@@ -148,12 +182,12 @@ export async function GET(request: NextRequest) {
     );
 
     // ── Time windows (route-owned display heuristics) ──
-    const now = new Date();
+    // (`now` is resolved above, before the lifecycle population —
+    // the current-month verdict and the windows share one clock.)
     const thirtyDaysAgoStr = thirtyDaysAgoKey(now);
     const sevenDaysAgo = new Date(now);
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
     const sevenDaysAgoStr = sevenDaysAgo.toISOString().split('T')[0];
-    const monthScoped = monthKey !== null;
 
     // ── §14 factor counting — the ONE shared implementation ──
     // Extracted verbatim into lib/risk-intelligence/factors.ts so the
@@ -309,6 +343,17 @@ export async function GET(request: NextRequest) {
     //  three calendar months ending there. A frame that has not
     //  started yet is reported unavailable, never assessed.
     // ═══════════════════════════════════════════════════
+    // ── §1.4 presentation labels — one cached read each, shared by the
+    //    organizational card and any label-bearing field of the response. ──
+    const [complaintTypeLabels, observationCategoryRows] = await Promise.all([
+      getSimpleListLabels('complaintTypes').catch(() => undefined as unknown as Record<string, string>),
+      getAll<ObservationCategory>(OBSERVATION_CATEGORIES_TABLE, TTL.STATIC).catch(() => [] as ObservationCategory[]),
+    ]);
+    const presentationLabels: PresentationLabels = {
+      complaintTypeLabels,
+      observationCategories: observationCategoryRows,
+    };
+
     const riskAssessment: V2ListAssessment = await (async (): Promise<V2ListAssessment> => {
       const { visibility, kpiVisible, restrictedSources } = viewerSourceVisibility(auth.permissions);
       const v2Context = { now, restrictedSources };
@@ -318,17 +363,20 @@ export async function GET(request: NextRequest) {
         const scopeAssessment = await assessEmployeeScope({
           endMonth,
           now,
+          // Lifecycle population agreed with the v1 list above — the
+          // v1 rows and the v2 block always cover the SAME people.
+          populationMode,
           // Engine loop restricted to the viewer's scope; a restricted
           // viewer's evidence set is ALSO reduced to in-scope-owned
           // records (the M0.5 boundary) so no out-of-scope record can
           // reach their result through a duplicate employee record.
-          onlyEmployeeIds: scopedEmployees.map((e: { id: string }) => e.id),
-          recordScope: scopeCtx.isUnrestricted ? undefined : new Set(scopedEmployees.map((e: { id: string }) => e.id)),
+          onlyEmployeeIds: populationEmployees.map((e: { id: string }) => e.id),
+          recordScope: scopeCtx.isUnrestricted ? undefined : new Set(populationEmployees.map((e: { id: string }) => e.id)),
         });
         const unrestricted = scopeCtx.isUnrestricted;
         const orgInput = scopedOrganizationalInput(
           scopeAssessment,
-          scopedEmployees.map((e: { id: string }) => e.id),
+          populationEmployees.map((e: { id: string }) => e.id),
           unrestricted,
         );
         const departmentOf = (employeeId: string): string | null => {
@@ -348,9 +396,10 @@ export async function GET(request: NextRequest) {
             departmentOfEmployee: departmentOf,
           }),
           visibility,
+          presentationLabels,
         );
 
-        const rows = scopedEmployees
+        const rows = populationEmployees
           .map((emp: { id: string }) => {
             const result = scopeAssessment.assessmentFor(emp.id);
             return result ? v2EmployeeRow(result, { visibility, kpiVisible }) : null;

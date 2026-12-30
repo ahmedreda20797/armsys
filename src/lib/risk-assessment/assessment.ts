@@ -383,6 +383,7 @@ export function assessEmployeeFromEvidence(input: AssessFromEvidenceInput): Asse
       undeterminedCount,
     }),
     sourcesStatus,
+    coverage: { attendance: attendanceCovered, kpi: kpiCovered },
   };
 
   return { assessment, evidence: { items, incidents }, scenarios };

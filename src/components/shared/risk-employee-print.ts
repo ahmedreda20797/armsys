@@ -19,6 +19,9 @@
 
 import type { PrintReportModel, PrintSection } from '@/components/print/print-report-store';
 import type { Locale } from '@/lib/i18n/dictionary';
+import { categoryLabel, recordFallbackTitle, sourceLabel, capaRootCauseLabel } from '@/lib/risk-assessment/presentation';
+import { EVIDENCE_REASON_AR } from '@/lib/risk-assessment/labels';
+import type { RiskSource } from '@/lib/risk-assessment/types';
 
 /** The Risk Center page's employee row (canonical result + org context). */
 export interface RiskEmployeePrintSource {
@@ -60,11 +63,22 @@ export interface RiskTracePrintSource {
       included: Array<{
         isoDay: string | null;
         category: string;
+        /** Server-resolved business label (§1.4). */
+        categoryLabel?: string;
         weight: number;
         members: Array<{ source: string; recordId: string; state: string; stateReason: string | null }>;
       }>;
-      pending: Array<{ source: string; recordId: string; reason: string }>;
+      pending: Array<{ source: string; recordId: string; reason: string; isoDay?: string | null }>;
       excludedByReason: Record<string, number>;
+    } | null;
+    /** Presentation-only summaries of exactly the traced records (resolved labels + titles). */
+    records?: {
+      followUps?: Array<{ id: string; subject: string | null; date: string | null }>;
+      observations?: Array<{ id: string; categoryLabel?: string; observationDate: string | null }>;
+      qualityDeductions?: Array<{ id: string; description: string | null; typeLabel?: string; date: string | null }>;
+      hrDeductions?: Array<{ id: string; reason: string | null; typeLabel?: string; deductionDate: string | null }>;
+      complaints?: Array<{ id: string; title: string | null; complaintTypeLabel?: string; createdAt: string | null }>;
+      capaCases?: Array<{ id: string; title: string | null }>;
     } | null;
   } | null;
 }
@@ -119,7 +133,12 @@ const V2_SOURCE_AR: Record<string, string> = {
   hrDeduction: 'خصم موارد بشرية', attendance: 'نتيجة حضور', complaint: 'شكوى عميل', capa: 'كابا',
 };
 const V2_REASON_AR: Record<string, string> = {
-  UNCORROBORATED: 'متابعة غير مدعومة بسجل موثق', AWAITING_APPROVAL: 'بانتظار الاعتماد',
+  // §4 RECORD-DOCTRINE — same vocabulary as lib/risk-assessment/labels.
+  UNCORROBORATED: 'متابعة داخلية مسجلة — بانتظار التحقق',
+  INTERNAL_PENDING_VERIFICATION: 'متابعة داخلية مسجلة — بانتظار التحقق',
+  MISSING_EMPLOYEE_ATTRIBUTION: 'لا يوجد موظف محدد على السجل',
+  INSUFFICIENT_INCIDENT_DETAILS: 'تفاصيل الحادثة غير كافية',
+  AWAITING_APPROVAL: 'بانتظار الاعتماد',
   ATTRIBUTION_UNDETERMINED: 'المسؤولية غير محددة', RCA_PENDING: 'تحليل السبب الجذري غير مكتمل',
   AWAITING_FINALIZATION: 'بانتظار الإقرار النهائي', NO_ASSOCIATED_EMPLOYEE: 'سبب بشري دون موظف مرتبط',
 };
@@ -129,6 +148,49 @@ const FACTOR_ORDER = [
   'delay', 'absence', 'quality', 'hr', 'complaint',
   'overdueCapa', 'criticalCapa', 'reopenedCapa', 'openCapa',
 ] as const;
+
+/** The risk-v2 envelope's presentation-only record summaries (contract: TraceRecordSummaries). */
+type V2TraceRecords = NonNullable<RiskTracePrintSource['riskAssessment']>['records'];
+
+/** Record-summary table of each source inside the trace's `records` (§1.4). */
+const SUMMARY_KEY: Partial<Record<RiskSource, 'followUps' | 'observations' | 'qualityDeductions' | 'hrDeductions' | 'complaints' | 'capaCases'>> = {
+  followUp: 'followUps',
+  observation: 'observations',
+  qualityDeduction: 'qualityDeductions',
+  hrDeduction: 'hrDeductions',
+  complaint: 'complaints',
+  capa: 'capaCases',
+};
+
+/**
+ * A traced record's print title — its summary title → the localized
+ * "Source — day" fallback. The database id is NEVER printed (§1.4).
+ */
+function printRecordTitle(
+  source: string,
+  recordId: string,
+  day: string | null | undefined,
+  records: V2TraceRecords,
+  locale: Locale,
+): string {
+  const key = SUMMARY_KEY[source as RiskSource];
+  const list = key && records ? (records[key] as Array<Record<string, unknown>> | undefined) : undefined;
+  const summary = list?.find((r) => r.id === recordId);
+  const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  let title: string | null = null;
+  if (summary) {
+    const s = summary as Record<string, unknown>;
+    title = text(s.subject)
+      ?? text(s.categoryLabel)
+      ?? text(s.description)
+      ?? text(s.reason)
+      ?? text(s.title)
+      ?? text(s.typeLabel)
+      ?? text(s.complaintTypeLabel)
+      ?? null;
+  }
+  return title ?? recordFallbackTitle(source as RiskSource, day, locale);
+}
 
 function dash(v: unknown): string {
   return v === null || v === undefined || v === '' ? '—' : String(v);
@@ -187,7 +249,10 @@ export function riskEmployeeToPrintModel(input: {
     });
 
     // The incidents the frame counts, with their member records.
+    // §1.4 — every cell is a resolved label or a record TITLE; no raw
+    // category key, no prefixed id, no database id reaches the page.
     const included = v2.evidence?.included ?? [];
+    const v2Records = v2.records ?? null;
     if (included.length > 0) {
       sections.push({
         heading: en ? 'Counted Incidents and Their Records (risk-v2)' : 'الحوادث المحتسبة وسجلاتها (risk-v2)',
@@ -195,11 +260,13 @@ export function riskEmployeeToPrintModel(input: {
           columns: en ? ['Day', 'Category', 'Attribution', 'Records'] : ['اليوم', 'الفئة', 'الإسناد', 'السجلات'],
           rows: included.map((incident) => [
             incident.isoDay ?? '—',
-            incident.category,
+            incident.categoryLabel ?? categoryLabel(incident.category, locale),
             incident.weight >= 1
               ? (en ? 'Employee' : 'الموظف')
               : incident.weight > 0 ? (en ? 'Shared' : 'مشتركة') : (en ? 'Elsewhere' : 'لغير الموظف'),
-            incident.members.map((m) => `${V2_SOURCE_AR[m.source] ?? m.source}:${m.recordId}`).join(' · ') || '—',
+            incident.members
+              .map((m) => `${sourceLabel(m.source as RiskSource, locale)}: ${printRecordTitle(m.source, m.recordId, incident.isoDay, v2Records, locale)}`)
+              .join(' · ') || '—',
           ]),
           ltrColumns: [3],
         },
@@ -211,7 +278,7 @@ export function riskEmployeeToPrintModel(input: {
       sections.push({
         heading: en ? 'Unresolved Records — Pending Verification (risk-v2)' : 'سجلات غير محسومة — بانتظار التحقق (risk-v2)',
         paragraphs: pending.map(
-          (p) => `• [${V2_SOURCE_AR[p.source] ?? p.source}] ${p.recordId} — ${V2_REASON_AR[p.reason] ?? p.reason}`,
+          (p) => `• ${printRecordTitle(p.source, p.recordId, p.isoDay, v2Records, locale)} — ${V2_REASON_AR[p.reason] ?? p.reason}`,
         ),
       });
     }
@@ -221,7 +288,7 @@ export function riskEmployeeToPrintModel(input: {
     if (excludedEntries.length > 0) {
       sections.push({
         heading: en ? 'Excluded Records (not evidence of risk)' : 'سجلات مستبعدة (لا تُعد دليل خطر)',
-        paragraphs: excludedEntries.map(([reason, count]) => `• ${reason}: ${count}`),
+        paragraphs: excludedEntries.map(([reason, count]) => `• ${EVIDENCE_REASON_AR[reason as keyof typeof EVIDENCE_REASON_AR] ?? reason}: ${count}`),
       });
     }
   }
@@ -238,21 +305,23 @@ export function riskEmployeeToPrintModel(input: {
   });
 
   // ── 3) Factors and their contribution ──
+  // §1.4 — the source-record column carries the record COUNT (the
+  // risk-v2 sections above list each record by title). Raw record ids
+  // are never printed.
   const factorRows = FACTOR_ORDER
     .filter((k) => (employee.breakdown[k]?.count ?? 0) > 0)
     .map((k) => [
       FACTOR_AR[k] ?? k,
       employee.breakdown[k].count,
       employee.breakdown[k].points,
-      (trace?.factorRecords?.[k] ?? []).slice(0, 8).join(' · ') || '—',
+      (trace?.factorRecords?.[k] ?? []).length,
     ]);
   sections.push({
     heading: en ? 'Risk Factors and Contribution' : 'عوامل الخطر ومساهمتها',
     paragraphs: trace?.basisLabel ? [trace.basisLabel] : undefined,
     table: {
-      columns: en ? ['Factor', 'Count', 'Points', 'Source record ids'] : ['العامل', 'العدد', 'النقاط', 'معرفات السجلات المصدرية'],
+      columns: en ? ['Factor', 'Count', 'Points', 'Source records'] : ['العامل', 'العدد', 'النقاط', 'السجلات المصدرية'],
       rows: factorRows.length > 0 ? factorRows : [[en ? 'No recorded risk factors' : 'لا توجد عوامل خطر مسجلة', '—', '—', '—']],
-      ltrColumns: [3],
     },
   });
 
@@ -277,7 +346,7 @@ export function riskEmployeeToPrintModel(input: {
 
   // ── 9) Corrective-action context ──
   const capaRows = (trace?.records?.capaCases ?? []).map((c) => [
-    c.title || c.id,
+    c.title || recordFallbackTitle('capa', null, locale),
     dash(c.status),
     dash(c.priority),
     dash(c.correctiveDueDate),

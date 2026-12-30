@@ -227,6 +227,62 @@ export const FollowUpsAnalyticsSections = memo(function FollowUpsAnalyticsSectio
         </section>
       )}
 
+      {/* ── §REPORT-ANALYTICS — management attention (Part 10.4) ──
+          Server-built, deterministic, each item carries its own source
+          record count + ids (evidence-linked). */}
+      {analytics.managementAttention.length > 0 && (
+        <section className="space-y-2">
+          <SectionHeading>أولويات تستدعي انتباه الإدارة</SectionHeading>
+          <ul className="space-y-1.5">
+            {analytics.managementAttention.map((item, i) => {
+              const Icon = INSIGHT_ICON[item.severity] ?? Info;
+              return (
+                <li
+                  key={i}
+                  className="rounded-lg border border-slate-700/40 bg-slate-900/40 px-3 py-2 text-xs text-slate-200 leading-relaxed print:border-slate-300 print:text-slate-800"
+                >
+                  <div className="flex items-start gap-2">
+                    <Icon className={`size-3.5 shrink-0 mt-0.5 ${INSIGHT_TONE[item.severity] ?? 'text-sky-400'}`} aria-hidden="true" />
+                    <span className="font-semibold">{item.title}</span>
+                  </div>
+                  <p className="mt-1 pr-6 text-slate-300 print:text-slate-700">{item.detail}</p>
+                  {item.recordIds.length > 0 && (
+                    <p className="mt-1 pr-6 text-[10px] text-slate-500 print:text-slate-500">
+                      <T>السجلات المصدر: </T>
+                      {formatNumber(item.recordIds.length, { locale })}
+                      <span className="hidden print:inline"> — {item.recordIds.join(', ')}</span>
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      {/* ── §REPORT-ANALYTICS — corrective-action outcome context (Part 10.3) ──
+          Counts only; the note explicitly declines a causation claim. */}
+      {analytics.correctiveActions && (
+        <section className="space-y-2">
+          <SectionHeading>الإجراءات التصحيحية — سياق النتائج</SectionHeading>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div className="rounded-xl border border-slate-700/50 bg-slate-900/40 p-3 print:border-slate-300">
+              <div className="text-[11px] text-slate-400"><T>سجلات بإجراء مسجل</T></div>
+              <div className="text-lg font-bold text-slate-100 tabular-nums print:text-slate-800">{formatNumber(analytics.correctiveActions.recordsWithAction, { locale })}</div>
+            </div>
+            <div className="rounded-xl border border-slate-700/50 bg-slate-900/40 p-3 print:border-slate-300">
+              <div className="text-[11px] text-slate-400"><T>حُلت بعد إجراء</T></div>
+              <div className="text-lg font-bold text-emerald-400 tabular-nums print:text-slate-800">{formatNumber(analytics.correctiveActions.resolvedWithAction, { locale })}</div>
+            </div>
+            <div className="rounded-xl border border-slate-700/50 bg-slate-900/40 p-3 print:border-slate-300">
+              <div className="text-[11px] text-slate-400"><T>ما زالت نشطة</T></div>
+              <div className="text-lg font-bold text-amber-400 tabular-nums print:text-slate-800">{formatNumber(analytics.correctiveActions.openWithAction, { locale })}</div>
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-400 leading-relaxed print:text-slate-600">{analytics.correctiveActions.note}</p>
+        </section>
+      )}
+
       {/* ── Management insights ── */}
       {analytics.insights.length > 0 && (
         <section className="space-y-2">

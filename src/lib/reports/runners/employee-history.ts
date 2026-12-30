@@ -17,7 +17,10 @@
 import { buildEmployeeHistory } from '@/lib/employee-history';
 import type { HistoryGranularity } from '@/lib/employee-history';
 import { CLASSIFICATION_AR, STATUS_AR } from '@/lib/risk-assessment/labels';
+import { followUpTypeLabel } from '@/lib/risk-assessment/presentation';
+import { getSimpleListLabels } from '@/lib/master-data/simple-lists';
 import type { ResolvedReportRequest } from '../scope';
+import type { ReportRunnerContext } from '../registry';
 import type { ReportDataModeInfo, ReportRunnerResult } from '../types';
 
 /** One row per history bucket. */
@@ -51,9 +54,24 @@ const GRANULARITIES: readonly HistoryGranularity[] = ['month', 'quarter', 'half'
 
 export async function runEmployeePerformanceHistoryReport(
   resolved: ResolvedReportRequest,
+  population?: ReportRunnerContext['population'],
 ): Promise<ReportRunnerResult<EmployeeHistoryReportRow>> {
   const employeeId = typeof resolved.filters.employeeId === 'string' ? resolved.filters.employeeId : '';
   if (!employeeId) {
+    return {
+      rows: [],
+      summary: { buckets: 0, bucketsWithData: 0, totalMonitoringRecords: 0 },
+      hasData: false,
+      dataMode: { dataMode: 'hybrid', scopeLabel: resolved.period.label, source: 'monthSnapshots+live' },
+    };
+  }
+
+  // §4E — the resolved population (lifecycle + eligibility gate, §1.3/
+  // §1.2): a person outside the population for this period — archived
+  // before it, not yet restored, or classified not-subject — yields NO
+  // row, never a zero row. Historical periods still include anyone the
+  // employment ledger employed in them.
+  if (population && !population.eligibleIds.has(employeeId)) {
     return {
       rows: [],
       summary: { buckets: 0, bucketsWithData: 0, totalMonitoringRecords: 0 },
@@ -71,12 +89,16 @@ export async function runEmployeePerformanceHistoryReport(
   const monthKeys = resolved.period.monthKeys;
   const fromMonth = monthKeys && monthKeys.length > 0 ? [...monthKeys].sort()[0] : null;
 
-  const dataset = await buildEmployeeHistory({
-    employeeId,
-    granularity,
-    fromMonth,
-    hrAuthorized: false, // HR counts stay excluded from the EXPORTED file (least privilege)
-  });
+  const [dataset, followUpTypeLabels] = await Promise.all([
+    buildEmployeeHistory({
+      employeeId,
+      granularity,
+      fromMonth,
+      hrAuthorized: false, // HR counts stay excluded from the EXPORTED file (least privilege)
+    }),
+    // §1.4 — recurring follow-up types print by label (one cached read).
+    getSimpleListLabels('followUpTypes').catch(() => undefined as unknown as Record<string, string>),
+  ]);
 
   if (!dataset) {
     return {
@@ -108,7 +130,9 @@ export async function runEmployeePerformanceHistoryReport(
     coverage: b.coverage === 'complete' ? 'كاملة' : b.coverage === 'partial' ? 'جزئية' : 'لا بيانات',
     monthsWithData: b.monthsWithData,
     monthsInBucket: b.months.length,
-    recurringTypes: b.monitoring.recurringTypes.map((r) => `${r.type}×${r.count}`).join(' · '),
+    recurringTypes: b.monitoring.recurringTypes
+      .map((r) => `${followUpTypeLabel(r.type, 'ar', { followUpTypeLabels })}×${r.count}`)
+      .join(' · '),
     notes: b.risk.monitoringGapMonths > 0 ? `${b.risk.monitoringGapMonths} شهر بلا رصد` : '',
   }));
 

@@ -19,6 +19,10 @@ import {
   buildOrgIndex,
   createCompanyIdResolver,
   findCompanyScopedCodeDuplicate,
+  isValidAssessmentClassification,
+  normalizeAssessmentClassification,
+  ASSESSMENT_CLASSIFICATION_LABELS_AR,
+  type AssessmentClassification,
   type EmployeeStatus,
   type OrgNode,
   type EmployeeCompanyInput,
@@ -74,6 +78,51 @@ export async function PUT(
         );
       }
       delete body.orgNodeId;
+    }
+
+    // ── ASSESSMENT CLASSIFICATION (explicit, never inferred) ──
+    // The client may send only one of the two known values. A change
+    // is audited like a lifecycle transition; an identical value is a
+    // no-op so a plain profile edit never writes a spurious audit row.
+    // Authorized by the SAME 'employees:update' + scope gate above —
+    // whoever may edit the employee may classify them.
+    if (body && typeof body === 'object' && 'assessmentClassification' in body) {
+      const raw = body as Record<string, unknown>;
+      if (!isValidAssessmentClassification(raw.assessmentClassification)) {
+        return NextResponse.json(
+          { error: 'تصنيف التقييم غير صالح — القيم المسموحة: خاضع للتقييم / غير خاضع للتقييم' },
+          { status: 400 },
+        );
+      }
+      const nextClassification = raw.assessmentClassification;
+      const previousClassification = normalizeAssessmentClassification(
+        (existing as { assessmentClassification?: unknown }).assessmentClassification,
+      );
+      if (nextClassification !== previousClassification) {
+        const actor = await resolveActor(permCheck.user?.id);
+        await updateRecord('employees', id, { assessmentClassification: nextClassification });
+        try {
+          await writeConfigAudit({
+            actorId: actor.id,
+            actorName: actor.name,
+            action: 'update',
+            entityType: 'employeeAssessmentClassification',
+            entityId: id,
+            monthKey: null,
+            before: { assessmentClassification: previousClassification },
+            after: { assessmentClassification: nextClassification },
+            details: `تصنيف تقييم الموظف ${existing.name ?? id}: ${ASSESSMENT_CLASSIFICATION_LABELS_AR[previousClassification]} ← ${ASSESSMENT_CLASSIFICATION_LABELS_AR[nextClassification]}`,
+          });
+        } catch (auditError) {
+          console.error('Assessment classification audit failed:', auditError);
+        }
+        // The classification is written and audited. Any OTHER profile
+        // fields in the same save continue through the normal update
+        // path below (the field itself is consumed here, never written
+        // twice).
+      }
+      // Consumed either way — a plain profile edit must not re-write it.
+      delete raw.assessmentClassification;
     }
 
     // ── M0.6-A + ADDENDUM LIFECYCLE ──

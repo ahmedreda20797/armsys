@@ -34,6 +34,12 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useAppStore } from '@/lib/store';
 import { useLanguage } from '@/lib/i18n/language-context';
 import { BROWSER_TITLE_DEFAULT, pageTitleFor } from '@/lib/navigation/browser-title';
+// §REPORT-IDENTITY (Part 7.3) — while a print preview is open, the tab
+// (and therefore the browser's print/PDF document title and suggested
+// filename) becomes the report identity. Composing it HERE — inside
+// the one controller that owns document.title — is what keeps the
+// §NO-STALE-TITLES observer from fighting the print overlay.
+import { usePrintReportStore, printDocumentTitleOf } from '@/components/print/print-report-store';
 
 export function BrowserTitleController() {
   const { user, loading } = useAuth();
@@ -43,6 +49,8 @@ export function BrowserTitleController() {
   // history doctrine) — they own the tab title while open.
   const employee360Open = useAppStore((s) => s.employee360Open);
   const departmentHealthOpen = useAppStore((s) => s.departmentHealthName !== null);
+  // The open print preview owns the title (report — subject — period).
+  const printReport = usePrintReportStore((s) => s.report);
   const { locale } = useLanguage();
 
   // The Header rule: only the registration of the CURRENT page counts.
@@ -52,7 +60,8 @@ export function BrowserTitleController() {
 
   let title = BROWSER_TITLE_DEFAULT;
   if (!loading && user) {
-    if (employee360Open) title = pageTitleFor('employee360', locale);
+    if (printReport) title = printDocumentTitleOf(printReport);
+    else if (employee360Open) title = pageTitleFor('employee360', locale);
     else if (departmentHealthOpen) title = pageTitleFor('operationsCenter', locale);
     else title = pageTitleFor(currentPage, locale, identityTitle);
   }

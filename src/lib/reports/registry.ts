@@ -32,6 +32,7 @@ import { groupQualityDeductionsByEmployee } from './grouping/quality-deductions-
 import { runFollowUpsReport, runFollowUpsEmployeeReport } from './runners/follow-ups';
 import { runFollowUpsMonitoringReport } from './runners/follow-ups-monitoring';
 import { runEmployeePerformanceHistoryReport } from './runners/employee-history';
+import { hasMetricDefinition } from './metric-definitions';
 
 // ─────────────────────────────────────────────────────────────
 //  Runner contract
@@ -43,6 +44,23 @@ export interface ReportRunnerContext {
   resolved: ResolvedReportRequest;
   /** Authenticated actor (from verifyPermission on the route). */
   actor: { userId: string; role: string };
+  /**
+   * §4E — the resolved population (lifecycle + eligibility gate, §1.3).
+   * Every runner narrows its employee list through eligibleIds BEFORE
+   * applyEmployeeScope, so rows, aggregates and exports all derive
+   * from ONE population. Absent only for direct legacy invocations.
+   */
+  population?: {
+    mode: 'current' | 'historical';
+    eligibleIds: ReadonlySet<string>;
+    summary: {
+      total: number;
+      eligible: number;
+      excludedByLifecycle: number;
+      excludedByClassification: number;
+      uncertain: number;
+    };
+  };
 }
 
 /** A report's data executor. Generic in its row type. */
@@ -112,7 +130,9 @@ export const QUALITY_DEDUCTIONS_REPORT: RegisteredReport<Record<string, unknown>
       { key: 'monetaryAmount', label: 'المبلغ المالي (اختياري)', origin: 'raw', source: 'quality-deductions' },
       { key: 'status', label: 'حالة الاعتماد', origin: 'raw' },
       { key: 'evidence', label: 'الدليل / الرابط', origin: 'raw', width: 28 },
-      { key: 'relatedCapaId', label: 'كابا مرتبطة', origin: 'raw' },
+      // §TECHNICAL-IDENTIFIERS — the CAPA reference prints as a
+      // readable "linked" label, never the raw database id (Part 6).
+      { key: 'relatedCapaId', label: 'إجراء تصحيحي مرتبط', origin: 'raw', present: 'link-ref' },
     ],
     availableMetrics: [
       { metricId: 'deductionCount', label: 'عدد الخصومات', origin: 'raw', unit: 'count' },
@@ -123,7 +143,7 @@ export const QUALITY_DEDUCTIONS_REPORT: RegisteredReport<Record<string, unknown>
     dataMode: 'live',
   },
   run: async (ctx) => {
-    const result = await runQualityDeductionsReport(ctx.resolved);
+    const result = await runQualityDeductionsReport(ctx.resolved, ctx.population);
     return result as unknown as ReportRunnerResult<Record<string, unknown>>;
   },
 };
@@ -139,6 +159,7 @@ const FOLLOW_UPS_FILTERS: ReportFilterSpec[] = [
   { key: 'toDate', label: 'إلى تاريخ', control: 'date' },
   { key: 'monthKey', label: 'الشهر', control: 'month-select' },
   { key: 'employeeId', label: 'الموظف', control: 'employee-single' },
+  { key: 'employeeIds', label: 'اختيار الموظفين', control: 'employee-multi' },
   { key: 'employeeScope', label: 'نطاق الموظفين', control: 'employee-scope' },
   { key: 'search', label: 'بحث باسم الموظف', control: 'text' },
   { key: 'department', label: 'القسم', control: 'department' },
@@ -188,19 +209,40 @@ export const FOLLOW_UPS_REPORT: RegisteredReport<Record<string, unknown>> = {
       { key: 'employeeName', label: 'الموظف', origin: 'raw' },
       { key: 'department', label: 'القسم', origin: 'raw' },
       { key: 'type', label: 'فئة المشكلة', origin: 'raw' },
+      { key: 'team', label: 'الفريق', origin: 'raw' },
+      // §RECORD-PRESENTATION (Part 5.1 / 9.2) — subject, description,
+      // notes, root cause, corrective action, outcome, status and
+      // evidence are SEPARATE columns. None duplicates another; raw
+      // keys (typeKey/priorityKey/statusKey) are never printed.
       { key: 'subject', label: 'الموضوع', origin: 'raw', width: 24 },
       { key: 'description', label: 'وصف المشكلة', origin: 'raw', width: 36 },
-      { key: 'observations', label: 'الملاحظات المسجلة', origin: 'raw', width: 28 },
+      { key: 'positiveNotes', label: 'الإيجابيات', origin: 'raw', width: 24 },
+      { key: 'negativeNotes', label: 'الملاحظات', origin: 'raw', width: 28 },
+      { key: 'rootCause', label: 'السبب الجذري', origin: 'raw', width: 24 },
+      { key: 'correctiveAction', label: 'الإجراء التصحيحي', origin: 'raw', width: 28 },
+      { key: 'outcome', label: 'النتيجة', origin: 'raw' },
+      // §REPORT-FIELDS (prior decision, test-pinned) — status stays an
+      // internal field (statusKey/statusLabel) and is NOT a printed
+      // column of this report; the outcome column carries the result.
+      { key: 'priority', label: 'الأولوية', origin: 'raw' },
       { key: 'resolutionLabel', label: 'مدة الحل', origin: 'raw' },
+      // §EVIDENCE-SEPARATION (Part 5.2) — a DEDICATED evidence column;
+      // the printable text carries every item, never mixed into notes.
+      { key: 'evidence', label: 'الأدلة المرفقة', origin: 'raw', width: 28 },
       { key: 'riskScore', label: 'مخاطر المتابعات', origin: 'canonical', source: 'risk-engine' },
       { key: 'riskLevel', label: 'مستوى المخاطر', origin: 'canonical', source: 'risk-engine' },
     ],
     availableMetrics: [
       { metricId: 'totalCount', label: 'إجمالي المتابعات', origin: 'raw', source: 'followUps', unit: 'count' },
+      { metricId: 'openCount', label: 'المتابعات المفتوحة', origin: 'canonical', source: 'followUps', unit: 'count' },
+      { metricId: 'closedCount', label: 'المتابعات المحلولة/المغلقة', origin: 'raw', source: 'followUps', unit: 'count' },
+      { metricId: 'overdueCount', label: 'متابعات متأخرة', origin: 'raw', source: 'followUps', unit: 'count' },
+      { metricId: 'completionRate', label: 'معدل إتمام المتابعات %', origin: 'raw', source: 'followUps', unit: 'percent' },
       { metricId: 'employees', label: 'الموظفون المشمولون', origin: 'raw', source: 'followUps', unit: 'count' },
       { metricId: 'departments', label: 'الأقسام الممثلة', origin: 'raw', source: 'followUps', unit: 'count' },
       { metricId: 'categories', label: 'فئات المشكلات', origin: 'raw', source: 'followUps', unit: 'count' },
       { metricId: 'measurableResolutions', label: 'حالات قابلة لقياس الحل', origin: 'raw', source: 'followUps', unit: 'count' },
+      { metricId: 'unmeasuredCount', label: 'حالات غير قابلة للقياس', origin: 'raw', source: 'followUps', unit: 'count' },
       { metricId: 'measurableResolutionPct', label: 'نسبة القابلية للقياس %', origin: 'raw', source: 'followUps', unit: 'percent' },
       { metricId: 'avgResolutionDays', label: 'متوسط مدة الحل (يوم)', origin: 'canonical', source: 'closedAt-createdAt', unit: 'days' },
     ],
@@ -208,7 +250,7 @@ export const FOLLOW_UPS_REPORT: RegisteredReport<Record<string, unknown>> = {
     dataMode: 'live',
   },
   run: async (ctx) => {
-    const result = await runFollowUpsReport(ctx.resolved);
+    const result = await runFollowUpsReport(ctx.resolved, ctx.population);
     return result as unknown as ReportRunnerResult<Record<string, unknown>>;
   },
 };
@@ -249,7 +291,7 @@ export const FOLLOW_UPS_EMPLOYEE_REPORT: RegisteredReport<Record<string, unknown
     dataMode: 'live',
   },
   run: async (ctx) => {
-    const result = await runFollowUpsEmployeeReport(ctx.resolved);
+    const result = await runFollowUpsEmployeeReport(ctx.resolved, ctx.population);
     return result as unknown as ReportRunnerResult<Record<string, unknown>>;
   },
 };
@@ -276,10 +318,12 @@ const KPI_REPORT_COLUMNS: ReportColumnSpec[] = [
   { key: 'overallKpiStatus', label: 'حالة KPI الإجمالية', origin: 'canonical', source: 'final-kpi', localize: 'system' },
   { key: 'kpiStatus', label: 'حالة التقرير', origin: 'canonical', source: 'final-kpi', localize: 'system' },
   { key: 'valueBasis', label: 'أساس القيمة', origin: 'raw', localize: 'system' },
-  { key: 'finalized', label: 'مجمّد', origin: 'raw' },
+  // §TECHNICAL-IDENTIFIERS — booleans print as نعم/لا, the scheme
+  // version as a business label; never `true`/`false`/a bare number.
+  { key: 'finalized', label: 'مجمّد', origin: 'raw', present: 'boolean' },
   { key: 'schemeName', label: 'مخطط KPI', origin: 'raw' },
-  { key: 'schemeVersion', label: 'إصدار المخطط', origin: 'raw' },
-  { key: 'archived', label: 'مؤرشف (أهلية تاريخية)', origin: 'raw' },
+  { key: 'schemeVersion', label: 'إصدار المخطط', origin: 'raw', present: 'scheme-version' },
+  { key: 'archived', label: 'مؤرشف (أهلية تاريخية)', origin: 'raw', present: 'boolean' },
 ];
 
 const KPI_REPORT_METRICS: ReportMetricSpec[] = [
@@ -305,14 +349,16 @@ const KPI_REPORT_FILTERS: ReportFilterSpec[] = [
     key: 'status',
     label: 'الحالة',
     control: 'select',
+    // §TECHNICAL-IDENTIFIERS — the option VALUE is the engine's status
+    // key (never shown); the LABEL is the business wording (Part 6).
     options: [
-      { value: 'AVAILABLE', label: 'AVAILABLE' },
-      { value: 'PENDING', label: 'PENDING' },
-      { value: 'INCOMPLETE', label: 'INCOMPLETE' },
-      { value: 'ZERO', label: 'ZERO' },
-      { value: 'FINALIZED', label: 'FINALIZED' },
-      { value: 'NOT_ELIGIBLE', label: 'NOT_ELIGIBLE' },
-      { value: 'NO_SCHEME', label: 'NO_SCHEME' },
+      { value: 'AVAILABLE', label: 'متاح' },
+      { value: 'PENDING', label: 'معلّق' },
+      { value: 'INCOMPLETE', label: 'غير مكتمل' },
+      { value: 'ZERO', label: 'صفر' },
+      { value: 'FINALIZED', label: 'مجمّد' },
+      { value: 'NOT_ELIGIBLE', label: 'غير مؤهل' },
+      { value: 'NO_SCHEME', label: 'لا يوجد مخطط' },
     ],
   },
   { key: 'minScore', label: 'أدنى درجة خام', control: 'text' },
@@ -345,7 +391,7 @@ const KPI_MONTHLY_REPORT: RegisteredReport = {
     dataMode: 'hybrid',
   },
   run: async (ctx) => {
-    const result = await runKpiReport(ctx.resolved, { kind: 'MONTHLY' });
+    const result = await runKpiReport(ctx.resolved, { kind: 'MONTHLY', population: ctx.population });
     return result as unknown as ReportRunnerResult<Record<string, unknown>>;
   },
 };
@@ -368,7 +414,7 @@ const KPI_MTD_REPORT: RegisteredReport = {
     dataMode: 'live',
   },
   run: async (ctx) => {
-    const result = await runKpiReport(ctx.resolved, { kind: 'MTD' });
+    const result = await runKpiReport(ctx.resolved, { kind: 'MTD', population: ctx.population });
     return result as unknown as ReportRunnerResult<Record<string, unknown>>;
   },
 };
@@ -391,7 +437,7 @@ const KPI_HISTORICAL_REPORT: RegisteredReport = {
     dataMode: 'snapshot',
   },
   run: async (ctx) => {
-    const result = await runKpiReport(ctx.resolved, { kind: 'HISTORICAL' });
+    const result = await runKpiReport(ctx.resolved, { kind: 'HISTORICAL', population: ctx.population });
     return result as unknown as ReportRunnerResult<Record<string, unknown>>;
   },
 };
@@ -437,7 +483,7 @@ export const QUALITY_DEDUCTIONS_GROUPED_REPORT: RegisteredReport<Record<string, 
     dataMode: 'live',
   },
   run: async (ctx) => {
-    const flat = await runQualityDeductionsReport(ctx.resolved);
+    const flat = await runQualityDeductionsReport(ctx.resolved, ctx.population);
     const groups = groupQualityDeductionsByEmployee(
       flat.rows as unknown as Parameters<typeof groupQualityDeductionsByEmployee>[0],
     );
@@ -476,6 +522,7 @@ export const KPI_MASTER_EMPLOYEE_REPORT: RegisteredReport<Record<string, unknown
     allowedFilters: [
       { key: 'monthKey', label: 'الشهر', control: 'month-select' },
       { key: 'employeeId', label: 'الموظف', control: 'employee-single' },
+      { key: 'employeeIds', label: 'اختيار الموظفين', control: 'employee-multi' },
       { key: 'employeeScope', label: 'نطاق الموظفين', control: 'employee-scope' },
       { key: 'department', label: 'القسم', control: 'department' },
       {
@@ -504,7 +551,7 @@ export const KPI_MASTER_EMPLOYEE_REPORT: RegisteredReport<Record<string, unknown
       { key: 'deductionReasons', label: 'أسباب خصم النقاط (KPI)', origin: 'raw', width: 60 },
       { key: 'evidenceRefs', label: 'الأدلة / الروابط', origin: 'raw', width: 28 },
       { key: 'summary', label: 'الملخص', origin: 'raw', width: 44 },
-      { key: 'archived', label: 'مؤرشف', origin: 'raw' },
+      { key: 'archived', label: 'مؤرشف', origin: 'raw', present: 'boolean' },
     ],
     availableMetrics: [
       { metricId: 'employees', label: 'عدد الموظفين', origin: 'raw', unit: 'count' },
@@ -517,7 +564,7 @@ export const KPI_MASTER_EMPLOYEE_REPORT: RegisteredReport<Record<string, unknown
     dataMode: 'hybrid',
   },
   run: async (ctx) => {
-    const result = await runKpiMasterEmployeeReport(ctx.resolved);
+    const result = await runKpiMasterEmployeeReport(ctx.resolved, ctx.population);
     return result as unknown as ReportRunnerResult<Record<string, unknown>>;
   },
 };
@@ -577,7 +624,7 @@ export const FOLLOW_UPS_MONITORING_REPORT: RegisteredReport<Record<string, unkno
     dataMode: 'live',
   },
   run: async (ctx) => {
-    const result = await runFollowUpsMonitoringReport(ctx.resolved);
+    const result = await runFollowUpsMonitoringReport(ctx.resolved, ctx.population);
     return result as unknown as ReportRunnerResult<Record<string, unknown>>;
   },
 };
@@ -651,7 +698,7 @@ export const EMPLOYEE_PERFORMANCE_HISTORY_REPORT: RegisteredReport<Record<string
     dataMode: 'hybrid',
   },
   run: async (ctx) => {
-    const result = await runEmployeePerformanceHistoryReport(ctx.resolved);
+    const result = await runEmployeePerformanceHistoryReport(ctx.resolved, ctx.population);
     return result as unknown as ReportRunnerResult<Record<string, unknown>>;
   },
 };
@@ -733,6 +780,15 @@ export function validateReportDefinition(def: ReportDefinition): string | null {
   for (const metric of def.availableMetrics) {
     if (metric.origin === 'canonical' && !metric.source) {
       return `canonical metric missing source: ${metric.metricId}`;
+    }
+  }
+  // §METRIC-DEFINITIONS — every declared metric must resolve to ONE
+  // authoritative definition (central table or inline). A metric with
+  // no definition anywhere is a contract violation: two reports could
+  // then present the same id with different meanings.
+  for (const metric of def.availableMetrics) {
+    if (!hasMetricDefinition(metric)) {
+      return `metric missing authoritative definition: ${metric.metricId} (${def.reportId})`;
     }
   }
   return null;

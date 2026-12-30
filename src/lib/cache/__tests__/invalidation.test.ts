@@ -79,10 +79,13 @@ describe('mutation-aware invalidation dependency map (§44)', () => {
       'requests', 'rules', 'quality', 'kpi', 'travel', 'biometrics',
       'followUps', 'capaCases', 'complaints', 'knowledgeBase',
       'hrDeductions', 'riskCenter', 'profile', 'userPreferences',
+      // §1.3/§1.2 — report runs re-resolve their lifecycle/eligibility
+      // population, so an employee lifecycle change refreshes them.
+      'reports',
     ]);
     // Namespace prefixes that would sweep whole families — never legal
     // as a dependency row on their own.
-    const BARE = new Set([JSON.stringify(['kpi']), JSON.stringify(['home'])]);
+    const BARE = new Set([JSON.stringify(['kpi']), JSON.stringify(['home']), JSON.stringify(['reports'])]);
     for (const [domain, keys] of Object.entries(DOMAIN_DEPENDENCIES)) {
       for (const key of keys) {
         assert.ok(key.length >= 1 && typeof key[0] === 'string', `${domain} has malformed key`);

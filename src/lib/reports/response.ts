@@ -11,6 +11,7 @@
 // ══════════════════════════════════════════════════════════════
 
 import type { ResolvedReportRequest } from './scope';
+import { applyMetricAvailability, resolveMetricDefinition } from './metric-definitions';
 import type {
   ReportDataModeInfo,
   ReportDefinition,
@@ -27,6 +28,12 @@ import type {
  * availableMetrics: a runner may never smuggle undeclared (or KPI-
  * valued) metrics into a report payload — the definition is the
  * contract.
+ *
+ * §METRIC-DEFINITIONS — a declared metric the runner could not
+ * honestly compute is emitted as an explicit `null` with its
+ * availability state (never dropped silently, never a bare 0). Every
+ * declared metric also ships its authoritative definition so screen,
+ * print and Excel explain it identically.
  */
 export function buildReportRunResponse<TRow>(
   definition: ReportDefinition,
@@ -34,15 +41,29 @@ export function buildReportRunResponse<TRow>(
   resolved: ResolvedReportRequest,
   runnerResult: ReportRunnerResult<TRow>,
   actor: { userId: string; role: string },
+  options: { locale?: 'ar' | 'en' } = {},
 ): ReportRunResponse<TRow> {
   const declaredMetrics = new Set(definition.availableMetrics.map((m) => m.metricId));
-  const summary: Record<string, number> = {};
+  // Keep ONLY declared, finite values — the availability pass then
+  // decides which of them is an honest null.
+  const declaredSummary: Record<string, number> = {};
   for (const [metricId, value] of Object.entries(runnerResult.summary ?? {})) {
     if (declaredMetrics.has(metricId) && typeof value === 'number' && Number.isFinite(value)) {
-      summary[metricId] = value;
+      declaredSummary[metricId] = value;
     }
   }
+  const { summary, metricAvailability } = applyMetricAvailability(declaredSummary, runnerResult.metricAvailability);
 
+  // §METRIC-DEFINITIONS — one definition per declared metric.
+  const locale = options.locale ?? 'ar';
+  const metricDefinitions: ReportRunResponse<TRow>['metricDefinitions'] = {};
+  for (const metric of definition.availableMetrics) {
+    metricDefinitions[metric.metricId] = resolveMetricDefinition(metric, locale);
+  }
+
+  // §REPORT-IDENTITY — the runner may describe the subject it
+  // actually computed over (e.g. the single employee's org context);
+  // the route's resolved scope identity is the default.
   const scope: ReportScopeInfo = {
     employeeScope: resolved.employeeScope,
     department: resolved.department,
@@ -50,6 +71,11 @@ export function buildReportRunResponse<TRow>(
       pageId: definition.permission.pageId,
       action: definition.permission.action ?? 'view',
     },
+    // §4C/§6 — the resolved population summary rides with every
+    // execution: the print header and the pre-print summary show the
+    // SAME numbers the rows were computed over.
+    ...(runnerResult.population ? { population: { ...runnerResult.population } } : {}),
+    ...(runnerResult.identity ? { identity: runnerResult.identity } : {}),
   };
 
   return {
@@ -72,6 +98,8 @@ export function buildReportRunResponse<TRow>(
     hasData: runnerResult.hasData === true && runnerResult.rows.length > 0,
     rows: runnerResult.rows,
     summary,
+    ...(Object.keys(metricAvailability).length > 0 ? { metricAvailability } : {}),
+    metricDefinitions,
     scope,
     // §REPORT-ANALYTICS — verbatim passthrough (absent when the runner
     // produced none).

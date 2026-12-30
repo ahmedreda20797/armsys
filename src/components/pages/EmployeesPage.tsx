@@ -79,6 +79,9 @@ import {
   EMPLOYEE_STATUSES,
   EMPLOYEE_STATUS_LABELS_AR,
   normalizeEmployeeStatus,
+  ASSESSMENT_CLASSIFICATIONS,
+  ASSESSMENT_CLASSIFICATION_LABELS_AR,
+  normalizeAssessmentClassification,
   buildOrgIndex,
   resolveEmployeeCompanyNodeId,
   type EmployeeStatus,
@@ -112,6 +115,8 @@ interface EmployeeFormData {
   mobile: string;
   residence: string;
   status: string;
+  /** Explicit assessment eligibility (never inferred from title/role). */
+  assessmentClassification: string;
 }
 
 const emptyForm: EmployeeFormData = {
@@ -126,6 +131,7 @@ const emptyForm: EmployeeFormData = {
   mobile: '',
   residence: '',
   status: 'active',
+  assessmentClassification: 'subject_to_assessment',
 };
 
 /** Canonical org node the current picker state resolves to. */
@@ -961,6 +967,7 @@ export default function EmployeesPage() {
       mobile: emp.mobile || '',
       residence: (emp as any).residence || '',
       status: normalizeEmployeeStatus(emp.status),
+      assessmentClassification: normalizeAssessmentClassification(emp.assessmentClassification),
     });
   }, []);
 
@@ -1224,6 +1231,30 @@ function expandAllSections() {
               </Select>
             </div>
           )}
+          <div className="space-y-2">
+            <Label className="text-slate-300"><T>تصنيف التقييم</T></Label>
+            {/* Explicit eligibility — a person classified "not subject"
+                is outside the assessment population (never a zero score).
+                Existing employees default to subject; never inferred. */}
+            <Select
+              value={form.assessmentClassification}
+              onValueChange={(v) => updateForm('assessmentClassification', v)}
+            >
+              <SelectTrigger className="bg-slate-800 border-slate-600 text-white">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {ASSESSMENT_CLASSIFICATIONS.map((c) => (
+                  <SelectItem key={c} value={c} className="text-white">
+                    {ASSESSMENT_CLASSIFICATION_LABELS_AR[c]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className="text-[10px] text-slate-500 leading-relaxed">
+              <T>يحدد ظهور الموظف في تقارير التقييم العادية — لا يُستنتج من المسمى الوظيفي أو النشاط</T>
+            </p>
+          </div>
         </div>
         <DialogFooter>
           <Button

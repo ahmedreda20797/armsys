@@ -26,7 +26,8 @@ import { normalizeEvidenceItems } from '@/lib/evidence-items';
 import { formatEvidenceItemsAsText } from '@/lib/evidence/presentation';
 import { applyEmployeeScope } from '../scope';
 import type { ResolvedReportRequest } from '../scope';
-import { loadEmployeeOrgRefs, employeeMatchesSearch, type EmployeeOrgRef } from '../employee-org';
+import { loadEmployeeOrgRefs, employeeMatchesSearch, narrowToPopulation, type EmployeeOrgRef } from '../employee-org';
+import type { ReportRunnerContext } from '../registry';
 import type { ReportDataModeInfo, ReportRunnerResult } from '../types';
 
 /** The canonical store this report reads (echoed in response meta). */
@@ -233,11 +234,18 @@ function isApprovedIgnoringArchive(
  * LIVE data mode: quality deductions have no monthly snapshot
  * store; this is current operational data by definition.
  */
-export async function runQualityDeductionsReport(resolved: ResolvedReportRequest): Promise<ReportRunnerResult<QualityDeductionReportRow>> {
-  const [records, employees] = await Promise.all([
+export async function runQualityDeductionsReport(
+  resolved: ResolvedReportRequest,
+  population?: ReportRunnerContext['population'],
+): Promise<ReportRunnerResult<QualityDeductionReportRow>> {
+  const [records, allEmployees] = await Promise.all([
     getAll<QualityDeduction>(QUALITY_DEDUCTIONS_SOURCE),
     loadEmployeeOrgRefs(),
   ]);
+  // §4E — the resolved population gates the employee list BEFORE the
+  // request's own selection narrows it (one population for rows,
+  // aggregates and exports).
+  const employees = narrowToPopulation(allEmployees, population);
 
   const rows = filterQualityDeductionRecords(records, employees, resolved);
   const summary = summarizeQualityDeductions(rows);

@@ -69,6 +69,8 @@ import { T } from '@/lib/i18n/T';
 import { translateUIText } from '@/lib/i18n/ui-text';
 import { formatDateTime, formatInteger, formatNumber } from '@/lib/i18n/format';
 import { openPrintReport } from '@/components/print/print-report-store';
+import type { PrintReportIdentity } from '@/components/print/print-report-store';
+import { fileNameFromDisposition } from '@/lib/reports/identity';
 import type {
   FollowUpEmployeeReportRow,
   FollowUpReportRow,
@@ -438,7 +440,10 @@ export default function FollowUpsReportWorkspace({ onClose }: { onClose: () => v
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `${activeDefinition?.reportId ?? 'report'}_${Date.now()}.xlsx`;
+        // §REPORT-IDENTITY (Part 7.1) — the server's descriptive
+        // Arabic filename (RFC 5987) is authoritative.
+        a.download = fileNameFromDisposition(res.headers.get('Content-Disposition'))
+          ?? `${activeDefinition?.name ?? 'report'}.xlsx`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -970,32 +975,67 @@ export function buildPrintModelForMode(
   const columns = definition.visibleColumns;
   const rows = response.rows as Row[];
 
+  // §REPORT-IDENTITY (Part 7.2) — the server-resolved scope identity:
+  // a single employee is the document subject; a group shows the named
+  // scope + employee count. Never an arbitrary employee name.
+  const identity = (response as unknown as { scope?: { identity?: PrintReportIdentity & { single: boolean; employeeCount?: number } } }).scope?.identity;
+  const identityBlock = identity?.single
+    ? {
+        name: identity.name,
+        code: identity.code,
+        department: identity.department,
+        team: identity.team,
+      }
+    : undefined;
+  const subjectLine = identity
+    ? [
+        identity.name,
+        identity.employeeCount != null && !identity.single
+          ? (locale === 'en' ? `Employees: ${identity.employeeCount}` : `عدد الموظفين: ${identity.employeeCount}`)
+          : null,
+      ].filter((s): s is string => !!s && s.trim() !== '').join(' — ')
+    : definition.description;
+  const subject = subjectLine || definition.description;
+
   if (mode === 'flat') {
     const analytics = input.analytics as FollowUpsReportAnalytics | undefined;
     const exec = analytics?.executive;
     const recordsTable = {
       heading: 'السجلات المسجلة (سجل لكل متابعة)',
       table: {
-        columns: ['التاريخ', 'الموظف', 'القسم', 'الفئة', 'الموضوع', 'مدة الحل', 'المخاطر'],
+        // §REPORT-FIELDS (kept) — no status / next-date / overdue-days /
+        // responsible columns; 'مدة الحل' remains permitted here.
+        columns: ['التاريخ', 'الموظف', 'القسم', 'الفئة', 'الموضوع', 'مدة الحل', 'النتيجة', 'المخاطر'],
         rows: rows.map((r) => [
           cell(r.date, locale), cell(r.employeeName, locale), cell(r.department, locale),
-          cell(r.type, locale), cell(r.subject, locale), cell(r.resolutionLabel, locale), cell(r.riskLevel, locale),
+          cell(r.type, locale), cell(r.subject, locale), cell(r.resolutionLabel, locale), cell(r.outcome, locale), cell(r.riskLevel, locale),
         ]),
       },
     };
+    // §RECORD-PRESENTATION (Part 5.1) — subject / description / notes /
+    // root cause / corrective action / outcome / status / evidence are
+    // SEPARATE lines. The subject is never duplicated into the
+    // description; evidence has its own labeled line and is never mixed
+    // into notes. Empty fields are omitted (never fabricated).
     const detailParagraphs = (rows as unknown as FollowUpReportRow[]).map((r, i) => {
       const lines = [
         `${i + 1}. ${r.date} — ${r.employeeName}${r.department ? ` (${r.department})` : ''} — ${r.type}`,
-        `الموضوع: ${r.subject}`,
+        `الموضوع: ${r.subject || '—'}`,
         r.description ? `الوصف: ${r.description}` : '',
-        r.observations ? `الملاحظات: ${r.observations}` : '',
-        `مدة الحل: ${r.resolutionLabel} · المخاطر: ${r.riskScore} (${r.riskLevel})`,
+        r.positiveNotes ? `الإيجابيات: ${r.positiveNotes}` : '',
+        r.negativeNotes ? `الملاحظات: ${r.negativeNotes}` : '',
+        r.rootCause ? `السبب الجذري: ${r.rootCause}` : '',
+        r.correctiveAction ? `الإجراء التصحيحي: ${r.correctiveAction}` : '',
+        `النتيجة: ${r.outcome} · مدة الحل: ${r.resolutionLabel}`,
+        r.evidence ? `الأدلة المرفقة: ${r.evidence}` : '',
+        `المخاطر: ${r.riskScore} (${r.riskLevel})`,
       ].filter(Boolean);
       return lines.join('\n');
     });
     return {
       title: definition.name,
-      subject: definition.description,
+      subject,
+      identity: identityBlock,
       period,
       generatedAt,
       stats: exec ? [
@@ -1008,6 +1048,20 @@ export function buildPrintModelForMode(
         ...(analytics ? [{ heading: 'نطاق درجات المخاطر', paragraphs: [analytics.scopeNote] }] : []),
         recordsTable,
         { heading: 'الوصف والملاحظات لكل سجل', paragraphs: detailParagraphs },
+        // §REPORT-ANALYTICS (Part 10.4) — evidence-linked attention list.
+        ...(analytics && analytics.managementAttention.length > 0 ? [{
+          heading: 'أولويات تستدعي انتباه الإدارة',
+          paragraphs: analytics.managementAttention.map((item) =>
+            `${item.title}: ${item.detail}${item.recordIds.length > 0 ? ` — السجلات المصدر (${item.recordIds.length}): ${item.recordIds.join(', ')}` : ''}`),
+        }] : []),
+        // §REPORT-ANALYTICS (Part 10.3) — corrective-action context.
+        ...(analytics && analytics.correctiveActions ? [{
+          heading: 'الإجراءات التصحيحية — سياق النتائج',
+          paragraphs: [
+            `سجلات بإجراء مسجل: ${analytics.correctiveActions.recordsWithAction} — حُلت بعد إجراء: ${analytics.correctiveActions.resolvedWithAction} — ما زالت نشطة: ${analytics.correctiveActions.openWithAction} — بدون إجراء مسجل: ${analytics.correctiveActions.recordsWithoutAction}`,
+            analytics.correctiveActions.note,
+          ],
+        }] : []),
       ],
       footerNote: 'المصدر: سجلات المتابعات المخولة ضمن النطاق — تحليل حتمي بلا ذكاء اصطناعي.',
     };
@@ -1018,7 +1072,8 @@ export function buildPrintModelForMode(
     const exec = analytics?.executive;
     return {
       title: definition.name,
-      subject: definition.description,
+      subject,
+      identity: identityBlock,
       period,
       generatedAt,
       stats: exec ? [
@@ -1043,6 +1098,19 @@ export function buildPrintModelForMode(
           table: { columns: ['الفئة', 'مقيسة', 'متوسط (يوم)', 'وسيط (يوم)'], rows: analytics.resolutionByCategory.map((r) => [r.group, r.measurable, r.avgDays ?? '—', r.medianDays ?? '—']) },
         }] : []),
         ...(analytics?.insights.length ? [{ heading: 'رؤى إدارية', paragraphs: analytics.insights.map((i) => `• ${i.message}`) }] : []),
+        // §REPORT-ANALYTICS — evidence-linked attention + corrective context.
+        ...(analytics && analytics.managementAttention.length > 0 ? [{
+          heading: 'أولويات تستدعي انتباه الإدارة',
+          paragraphs: analytics.managementAttention.map((item) =>
+            `${item.title}: ${item.detail}${item.recordIds.length > 0 ? ` — السجلات المصدر (${item.recordIds.length}): ${item.recordIds.join(', ')}` : ''}`),
+        }] : []),
+        ...(analytics && analytics.correctiveActions ? [{
+          heading: 'الإجراءات التصحيحية — سياق النتائج',
+          paragraphs: [
+            `سجلات بإجراء مسجل: ${analytics.correctiveActions.recordsWithAction} — حُلت بعد إجراء: ${analytics.correctiveActions.resolvedWithAction} — ما زالت نشطة: ${analytics.correctiveActions.openWithAction}`,
+            analytics.correctiveActions.note,
+          ],
+        }] : []),
         {
           heading: 'ملخصات الموظفين (موظف لكل سطر)',
           table: {
@@ -1069,7 +1137,8 @@ export function buildPrintModelForMode(
   const series = analytics.byMonth.length > 1 ? analytics.byMonth : analytics.byDay;
   return {
     title: definition.name,
-    subject: definition.description,
+    subject,
+    identity: identityBlock,
     period,
     generatedAt,
     stats: [

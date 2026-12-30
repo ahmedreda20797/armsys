@@ -25,6 +25,7 @@
 
 import type { OrganizationalRiskAssessment } from './organizational-risk';
 import type { ProjectedAssessment } from './projection';
+import type { DimensionDisplayRow } from './dimension-display';
 import type {
   AssessmentFrame,
   AssessmentMode,
@@ -122,6 +123,14 @@ export interface V2EmployeeRow {
   /** Viewer-visible incidents whose responsibility is still undetermined. */
   undeterminedCount: number;
   dimensions: V2DimensionRow[];
+  /**
+   * §1.1 — the COMPLETE five-dimension display set with an explicit
+   * state each (ASSESSED_WITH_RISK / NO_IDENTIFIED_RISK /
+   * PENDING_VERIFICATION / INSUFFICIENT_DATA). Derived from actual
+   * evidence + coverage facts; never a score source; the overall
+   * assessment above stays canonical.
+   */
+  dimensionStates: DimensionDisplayRow[];
   kpiSignal: KpiSignal | null;
   correctiveEffectiveness: CorrectiveEffectiveness | null;
 }
@@ -164,6 +173,8 @@ export interface TraceMember {
 export interface TraceIncident {
   key: string;
   category: RiskCategory;
+  /** Resolved business label of the category — raw keys never render (§1.4). */
+  categoryLabel?: string;
   dimension: RiskDimension;
   severity: Severity | null;
   isoDay: string | null;
@@ -205,7 +216,12 @@ export interface TraceEvidence {
   window: { from: string; to: string };
 }
 
-/** Presentation-only summaries of exactly the traced, visible records. */
+/**
+ * Presentation-only summaries of exactly the traced, visible records.
+ * Every stored enum/key field carries its resolved `*Label` sibling —
+ * raw ids/keys stay for traceability and navigation but are never a
+ * business-facing label (§1.4).
+ */
 export interface TraceRecordSummaries {
   followUps: unknown[];
   observations: unknown[];

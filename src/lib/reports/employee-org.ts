@@ -100,6 +100,21 @@ export async function loadEmployeeOrgRefs(): Promise<EmployeeOrgRef[]> {
 }
 
 /**
+ * §4E — narrow an employee list to the run's RESOLVED population
+ * (lifecycle + eligibility gate, §1.3/§1.2). Called by every employee-
+ * list runner BEFORE applyEmployeeScope, so rows, aggregates and
+ * exports all derive from ONE population. With no population in the
+ * context (direct legacy invocation) the list is returned unchanged.
+ */
+export function narrowToPopulation<T extends { id: string }>(
+  employees: ReadonlyArray<T>,
+  population?: { eligibleIds: ReadonlySet<string> } | null,
+): T[] {
+  if (!population) return [...employees];
+  return employees.filter((e) => population.eligibleIds.has(e.id));
+}
+
+/**
  * Substring match against the normalized name+code blob. Diacritic
  * and Alef-variant insensitive via the shared search normalizer.
  */

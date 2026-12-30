@@ -157,8 +157,8 @@ function applyDimensionModifiers(
     kpiSignal: KpiSignal;
     windowIncidents: ReadonlyArray<Incident>;
   },
-): { likelihood: Likelihood; modifiers: Array<{ id: ModifierId; effect: 1 | -1; detail: string }> } {
-  const modifiers: Array<{ id: ModifierId; effect: 1 | -1; detail: string }> = [];
+): { likelihood: Likelihood; modifiers: ScenarioResult['appliedModifiers'] } {
+  const modifiers: ScenarioResult['appliedModifiers'] = [];
   let likelihood = baseLikelihood;
 
   const dimensionCapas = context.capaCases;
@@ -177,7 +177,9 @@ function applyDimensionModifiers(
       : (r1.verificationResult === 'not_effective' || r1.verificationResult === 'partially_effective')
         ? 'فحص فعالية غير فعّال'
         : 'تكرار بعد إجراء مكتمل';
-    modifiers.push({ id: 'R1', effect: 1, detail: `فشل الإجراء التصحيحي (${why}) — CAPA ${r1.capaId || r1.id}` });
+    // Business-facing text carries NO record ids (approved §1.4) — the
+    // CAPA identity rides in `capaIds` for internal traceability.
+    modifiers.push({ id: 'R1', effect: 1, detail: `فشل الإجراء التصحيحي (${why})`, capaIds: [r1.id] });
   }
 
   // R2 — chronic recurrence across the two preceding frames.
@@ -202,7 +204,7 @@ function applyDimensionModifiers(
       && !hasVerifiedIncidentOnOrAfter(dimension, isoDayOf(c.verificationDate), context.windowIncidents));
     if (controlled) {
       likelihood -= 1;
-      modifiers.push({ id: 'R3', effect: -1, detail: `إجراء فعّال مُتحقق منه دون تكرار لاحق — CAPA ${controlled.capaId || controlled.id}` });
+      modifiers.push({ id: 'R3', effect: -1, detail: 'إجراء فعّال مُتحقق منه دون تكرار لاحق', capaIds: [controlled.id] });
     }
   }
 

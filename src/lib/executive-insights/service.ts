@@ -15,7 +15,7 @@ import { getAllBatch } from '@/lib/db';
 import type { EmployeeScopeContext } from '@/lib/scope';
 import { dedupeEmployeesByIdentity, employeeIdentityKey } from '@/lib/risk/employee-identity';
 import { loadOrgIndex } from '@/lib/reports/employee-org';
-import { attachEmployeeCompanyId } from '@/lib/organization';
+import { attachEmployeeCompanyId, resolvePopulation } from '@/lib/organization';
 import { filterEmployeesInScope, filterRowsByEmployeeScope } from '@/lib/scope/server';
 import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
 import { getSimpleListLabels } from '@/lib/master-data/simple-lists';
@@ -91,7 +91,12 @@ export async function buildExecutiveInsightsForScope(options: BuildExecutiveInsi
     orgIndex,
     filterEmployeesInScope(batch.get('employees') || [], scopeCtx),
   );
-  const identityIndex = dedupeEmployeesByIdentity(scopedEmployees);
+  // ── Lifecycle population (approved §1.3) — Executive Insights
+  //    describe the CURRENT workforce: archived/inactive employees
+  //    leave the population and its headcounts (their historical
+  //    records stay untouched; scope filtering already applied above).
+  const { eligible: lifecycleEmployees } = resolvePopulation(scopedEmployees, new Map(), { mode: 'current' });
+  const identityIndex = dedupeEmployeesByIdentity(lifecycleEmployees);
   const identityOf = (id: string | null | undefined) =>
     id ? identityIndex.identityOf(id) ?? employeeIdentityKey({ code: null, name: id }) : null;
 
@@ -119,7 +124,7 @@ export async function buildExecutiveInsightsForScope(options: BuildExecutiveInsi
       capaCases,
     },
     identityOf,
-    { months, now, scopedEmployees: scopedEmployees.length },
+    { months, now, scopedEmployees: lifecycleEmployees.length },
   );
 
   // ── Frozen KPI series from monthSnapshots (VERBATIM; closed preferred,
@@ -171,7 +176,7 @@ export async function buildExecutiveInsightsForScope(options: BuildExecutiveInsi
   //    The viewer's scope bounds both the engine loop and the evidence
   //    (M0.5). Never throws: a failure leaves the frames null — the
   //    rule then reads the legacy average and the fallback is disclosed. ──
-  const scopedIds = scopedEmployees.map((e: { id: string }) => e.id);
+  const scopedIds = lifecycleEmployees.map((e: { id: string }) => e.id);
   const riskFrames: RiskHeadcountFrame[] | null = await (async (): Promise<RiskHeadcountFrame[] | null> => {
     const endMonths = months.slice(-2);
     if (endMonths.length === 0 || scopedIds.length === 0) return null;
@@ -221,7 +226,7 @@ export async function buildExecutiveInsightsForScope(options: BuildExecutiveInsi
   return {
     periodLabel: `${months[0]} → ${months[months.length - 1]}`,
     windowMonths: months,
-    scopedEmployees: scopedEmployees.length,
+    scopedEmployees: lifecycleEmployees.length,
     insights,
     basisNotes,
     riskAssessment: { basis: riskRule.basis, fellBack: riskRule.fellBack, frames: riskFrames },

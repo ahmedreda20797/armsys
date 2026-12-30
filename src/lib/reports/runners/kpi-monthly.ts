@@ -13,6 +13,7 @@
 // ══════════════════════════════════════════════════════════════
 
 import type { ResolvedReportRequest } from '../scope';
+import type { ReportRunnerContext } from '../registry';
 import type { ReportRunnerResult } from '../types';
 import {
   buildMonthlyKpiReport,
@@ -77,12 +78,29 @@ export function toKpiMonthlyExportRows(report: KpiMonthlyReport): KpiMonthlyExpo
 //  Shared runner core
 // ─────────────────────────────────────────────────────────────
 
-function scopeLimitOf(resolved: ResolvedReportRequest): ReadonlyArray<string> | null {
-  switch (resolved.employeeScope.mode) {
-    case 'single': return [resolved.employeeScope.employeeId];
-    case 'multiple': return resolved.employeeScope.employeeIds;
-    default: return null;
-  }
+/**
+ * The employee allow-list handed to the canonical KPI engine.
+ * §4E — with a resolved population (lifecycle + eligibility gate,
+ * §1.3/§1.2) the limit is the request's selection INTERSECTED with the
+ * eligible set (an 'all' selection → the whole eligible set), so the
+ * engine computes over exactly the resolved population and nothing
+ * wider. Without a population (direct legacy invocation) the limit is
+ * the request's own selection, unchanged.
+ */
+function scopeLimitOf(
+  resolved: ResolvedReportRequest,
+  population?: ReportRunnerContext['population'],
+): ReadonlyArray<string> | null {
+  const requested: ReadonlyArray<string> | null = (() => {
+    switch (resolved.employeeScope.mode) {
+      case 'single': return [resolved.employeeScope.employeeId];
+      case 'multiple': return resolved.employeeScope.employeeIds;
+      default: return null;
+    }
+  })();
+  if (!population) return requested;
+  if (requested === null) return [...population.eligibleIds];
+  return requested.filter((id) => population.eligibleIds.has(id));
 }
 
 function parseRangeFilter(
@@ -111,6 +129,8 @@ function dataModeOf(report: KpiMonthlyReport): ReportRunnerResult['dataMode'] {
 
 export interface RunKpiReportOptions {
   kind: 'MONTHLY' | 'MTD' | 'HISTORICAL';
+  /** §4E — the run's resolved population (lifecycle + eligibility gate). */
+  population?: ReportRunnerContext['population'];
 }
 
 /**
@@ -134,7 +154,7 @@ export async function runKpiReport(
     now: new Date(),
     filters: {
       department: resolved.department ?? undefined,
-      scopeLimit: scopeLimitOf(resolved),
+      scopeLimit: scopeLimitOf(resolved, options.population),
       status: typeof resolved.filters.status === 'string'
         ? (resolved.filters.status as KpiReportRow['rowStatus'])
         : undefined,

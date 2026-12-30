@@ -8,6 +8,8 @@ import { resolveActor } from '@/lib/auth/actor-resolver';
 import {
   ORG_NODES_TABLE,
   DEFAULT_EMPLOYEE_STATUS,
+  DEFAULT_ASSESSMENT_CLASSIFICATION,
+  isValidAssessmentClassification,
   MEMBERSHIP_EVENTS_TABLE,
   buildMembershipEvent,
   validateOrgAssignmentTarget,
@@ -263,6 +265,12 @@ export async function POST(request: NextRequest) {
       // M0.6-A: lifecycle default. Legacy employees (no field) keep
       // reading as active via normalizeEmployeeStatus.
       status: DEFAULT_EMPLOYEE_STATUS,
+      // Assessment eligibility default: new employees are subject to
+      // assessment unless an authorized creator explicitly classifies
+      // them otherwise (validated — never inferred from title/role).
+      assessmentClassification: isValidAssessmentClassification(body?.assessmentClassification)
+        ? body.assessmentClassification
+        : DEFAULT_ASSESSMENT_CLASSIFICATION,
     });
 
     // ── APPEND-ONLY MEMBERSHIP LEDGER ('joined') ──

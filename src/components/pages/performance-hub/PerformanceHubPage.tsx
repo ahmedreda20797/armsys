@@ -32,7 +32,7 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
 import { EmployeeSearchInput } from '@/components/shared/EmployeeSearchInput';
-import { useEmployees } from '@/hooks/use-queries';
+import { useCurrentEmployees } from '@/hooks/use-queries';
 import { useMonthSnapshots, usePerformanceHub } from '@/hooks/use-kpi-queries';
 import { EmployeeHistoryDialog } from './EmployeeHistoryDialog';
 import { usePageState } from '@/hooks/use-page-state';
@@ -120,7 +120,7 @@ function HubBody() {
   const employeeId = view.employeeId;
   const month = view.month;
 
-  const employeesQuery = useEmployees();
+  const employeesQuery = useCurrentEmployees();
   const snapshotsQuery = useMonthSnapshots();
 
   const monthOptions = useMemo(

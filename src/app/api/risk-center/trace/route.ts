@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAllBatch } from '@/lib/db';
+import { getAll, getAllBatch, TTL } from '@/lib/db';
 import { dedupeEmployeesByIdentity, employeeIdentityKey } from '@/lib/risk/employee-identity';
 import { loadOrgIndex } from '@/lib/reports/employee-org';
 import { attachEmployeeCompanyId } from '@/lib/organization';
@@ -16,11 +16,15 @@ import { isEffectiveDeduction } from '@/lib/quality-deductions/domain';
 import { buildRiskFactors, thirtyDaysAgoKey, type RiskFactorRecords } from '@/lib/risk-intelligence/factors';
 import { RISK_FACTOR_LABELS } from '@/lib/risk-intelligence/labels';
 import { getSimpleListLabels } from '@/lib/master-data/simple-lists';
+import { OBSERVATION_CATEGORIES_TABLE } from '@/lib/observation-categories';
+import type { ObservationCategory } from '@/types/quality-kpi';
+import type { PresentationLabels } from '@/lib/risk-assessment/presentation';
 // ── risk-v2 (docs/RISK-METHODOLOGY.md) — the canonical assessment and
 //    its full evidence trace, computed alongside v1 until validated.
 //    A v2 engine failure degrades to an explicit `available:false`
 //    envelope; the v1 fields below are still returned. ──
 import { assessEmployeeScope } from '@/lib/risk-assessment/data/assess-scope';
+import { monthKeyOfDate } from '@/lib/risk-assessment/frame';
 import {
   buildTraceEvidence,
   buildTraceRecords,
@@ -85,7 +89,7 @@ export async function GET(request: NextRequest) {
     }
 
     const now = new Date();
-    const [batch, followUpTypeLabels, orgIndex] = await Promise.all([
+    const [batch, followUpTypeLabels, complaintTypeLabels, observationCategoryRows, orgIndex] = await Promise.all([
       getAllBatch([
         'employees',
         'attendance',
@@ -98,11 +102,21 @@ export async function GET(request: NextRequest) {
       // §DYNAMIC-LABELS — configured category labels (one cached read;
       // dynamically added/renamed types present their configured label).
       getSimpleListLabels('followUpTypes'),
+      // §1.4 presentation — complaint-type labels for the evidence trace.
+      getSimpleListLabels('complaintTypes').catch(() => undefined as unknown as Record<string, string>),
+      // §1.4 presentation — observation-category names resolve the
+      // engine's obs:<categoryId> keys (one cached master-data read).
+      getAll<ObservationCategory>(OBSERVATION_CATEGORIES_TABLE, TTL.STATIC).catch(() => [] as ObservationCategory[]),
       // §CODE-UNIQUE-PER-COMPANY — one cached orgNodes read scopes the
       // identity to the employee's company bucket, exactly as the Risk
       // Center route does (trace and center must agree on the key).
       loadOrgIndex(),
     ]);
+    const presentationLabels: PresentationLabels = {
+      followUpTypeLabels,
+      complaintTypeLabels,
+      observationCategories: observationCategoryRows,
+    };
 
     const scopeCtx = await resolveEmployeeScopeFromDb(authScopeViewer(auth), undefined, auth.permissions);
     const scopedEmployees = attachEmployeeCompanyId(
@@ -225,13 +239,18 @@ export async function GET(request: NextRequest) {
           now,
           onlyEmployeeIds: [employeeId],
           recordScope: scopeCtx.isUnrestricted ? undefined : new Set(scopedEmployees.map((e: { id: string }) => e.id)),
+          // Lifecycle population (approved §1.3): the current frame
+          // traces ACTIVE employees; a past frame traces anyone the
+          // employment ledger employed in it (archive-month history).
+          populationMode: endMonth === monthKeyOfDate(now) ? 'current' : 'historical',
         });
         const result = scopeAssessment.assessmentFor(employeeId);
         if (!result) return v2TraceUnavailable(v2Context, 'NO_ASSESSMENT');
 
         // Record summaries are looked up in the SAME restricted tables
-        // the engine read (no second retrieval path).
-        const evidence = buildTraceEvidence(result, { visibility, kpiVisible });
+        // the engine read (no second retrieval path). Labels resolve
+        // server-side with the master data loaded above (§1.4).
+        const evidence = buildTraceEvidence(result, { visibility, kpiVisible, labels: presentationLabels });
         const records = buildTraceRecords(evidence, {
           rows: {
             followUps: scopeAssessment.tables.followUps,
@@ -242,7 +261,7 @@ export async function GET(request: NextRequest) {
             capaCases: scopeAssessment.tables.capaCases,
             attendanceResults: scopeAssessment.tables.attendanceResults,
           },
-        }, visibility);
+        }, visibility, presentationLabels);
 
         return {
           ...v2Envelope(v2Context, {

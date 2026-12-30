@@ -33,7 +33,17 @@
 //  employee's confidence.
 // ══════════════════════════════════════════════════════════════
 
-import { attachEmployeeCompanyId } from '@/lib/organization';
+import { attachEmployeeCompanyId, normalizeEmployeeStatus } from '@/lib/organization';
+import {
+  monthRangeOf,
+  loadEmploymentEventIndex,
+} from '@/lib/organization/population-server';
+import {
+  employmentOverlapsRange,
+  foldEmploymentPeriods,
+  type EmploymentEvent,
+  type EmploymentPeriod,
+} from '@/lib/organization/employment-periods';
 import { loadOrgIndex, resolveEmployeeOrgLabelsMap } from '@/lib/reports/employee-org';
 import {
   dedupeEmployeesByIdentity,
@@ -43,7 +53,7 @@ import {
 import { assessEmployeeFromEvidence, type AssessEmployeeResult } from '../assessment';
 import { attributeIncidents } from '../attribution';
 import { monthKeyOfRecord, SOURCE_MONTH_FIELDS } from '../evidence/util';
-import { assessmentModeFor, frameFor } from '../frame';
+import { assessmentModeFor, frameFor, monthKeyOfDate } from '../frame';
 import { buildIncidents } from '../incidents';
 import { normalizeEvidenceAsOf } from '../normalize';
 import type {
@@ -77,6 +87,15 @@ export interface AssessScopeOptions {
   /** Frame END month YYYY-MM (current or selected). */
   now: Date;
   endMonth: string;
+  /**
+   * Lifecycle population mode (approved §1.3): 'current' (default)
+   * assesses ACTIVE employees only — archived/inactive employees never
+   * appear in current operational populations. 'historical' assesses
+   * every identity the employment ledger places inside the frame
+   * (archive-month inclusion; legacy rows without a reliable date are
+   * INCLUDED and disclosed as uncertain — never silently dropped).
+   */
+  populationMode?: 'current' | 'historical';
   /**
    * Restrict the engine loop to these EMPLOYEE RECORD ids (each with
    * its whole identity). Omit to assess everyone in the population.
@@ -127,6 +146,10 @@ interface Population {
   labels: OrgLabels;
   /** Employee record id → department label. */
   departments: Map<string, string | null>;
+  /** Employee record id → row (lifecycle folding needs createdAt). */
+  employeesById: Map<string, EmployeeRow>;
+  /** The employment ledger, indexed by employee record id (empty for current mode). */
+  employmentEvents: Map<string, EmploymentEvent[]>;
   /** Population-wide follow-ups + department labels — the monitored-department fact (§7.2) never narrows with the viewer. */
   monitoring: { followUps: RawRow[]; departments: Map<string, string | null> };
   /** Global normalized evidence + attributed incidents. */
@@ -197,17 +220,23 @@ function restrictTables(
 async function loadPopulation(
   endMonth: string,
   now: Date,
-  options: { fromMonth?: string; recordScope?: ReadonlySet<string> } = {},
+  options: { fromMonth?: string; recordScope?: ReadonlySet<string>; populationMode?: 'current' | 'historical' } = {},
 ): Promise<Population> {
-  const [loaded, orgIndex] = await Promise.all([
+  const [loaded, orgIndex, employmentEvents] = await Promise.all([
     loadRiskEvidenceTables(endMonth, options.fromMonth ? { fromMonth: options.fromMonth } : {}),
     loadOrgIndex(),
+    // The ledger is needed only when a HISTORICAL frame decides
+    // employment from periods; one cached read shared by the whole run.
+    options.populationMode === 'historical'
+      ? loadEmploymentEventIndex()
+      : Promise.resolve(new Map<string, EmploymentEvent[]>()),
   ]);
   const tables = options.recordScope ? restrictTables(loaded, options.recordScope) : loaded;
 
   const employees = tables.employees.filter(
     (row): row is EmployeeRow => !!row && typeof row.id === 'string' && row.id !== '',
   );
+  const employeesById = new Map(employees.map((row) => [row.id, row]));
   // Identity is scoped to the employee's company bucket (codes repeat
   // across companies by design) — the same resolver the v1 route uses.
   const identityIndex = dedupeEmployeesByIdentity(
@@ -340,6 +369,8 @@ async function loadPopulation(
     identityIndex,
     labels,
     departments,
+    employeesById,
+    employmentEvents,
     monitoring: { followUps: loaded.followUps, departments: monitoringDepartments },
     items,
     incidents,
@@ -369,8 +400,15 @@ function monitoredDepartmentsOf(population: Population, frameMonths: ReadonlyArr
 }
 
 /** Restrict the engine loop to the identities of `onlyEmployeeIds` (empty = everyone). */
-function selectTargets(population: Population, onlyEmployeeIds?: ReadonlyArray<string>): string[] {
-  const everyone = [...population.idsByIdentity.keys()];
+function selectTargets(
+  population: Population,
+  onlyEmployeeIds?: ReadonlyArray<string>,
+  lifecycleAllowed?: ReadonlySet<string>,
+): string[] {
+  let everyone = [...population.idsByIdentity.keys()];
+  // Lifecycle population (approved §1.3) narrows WHO is assessed — it
+  // never changes what any assessed person's result is.
+  if (lifecycleAllowed) everyone = everyone.filter((key) => lifecycleAllowed.has(key));
   if (!onlyEmployeeIds || onlyEmployeeIds.length === 0) return everyone;
   const wanted = new Set<string>();
   for (const employeeId of onlyEmployeeIds) {
@@ -378,6 +416,94 @@ function selectTargets(population: Population, onlyEmployeeIds?: ReadonlyArray<s
     if (key) wanted.add(key);
   }
   return everyone.filter((key) => wanted.has(key));
+}
+
+// ─────────────────────────────────────────────────────────────
+//  Lifecycle population (approved §1.3) — WHO is assessed per frame
+//
+//  current      → identities whose PRIMARY record is active.
+//  historical   → identities the employment ledger places inside the
+//                 frame: union of the member records' folded periods
+//                 overlaps the frame's day range. A legacy archived
+//                 row with NO ledger event and NO parseable archivedAt
+//                 has no reliable boundary — it is INCLUDED (history
+//                 preserved) and reported uncertain; it is never
+//                 silently classified employed or not employed.
+// ─────────────────────────────────────────────────────────────
+
+export interface LifecycleVerdict {
+  allowed: Set<string>;
+  /** Identity keys whose inclusion rests on an undocumented date. */
+  uncertain: Set<string>;
+}
+
+function frameDayRange(frameMonths: ReadonlyArray<string>): { startDay: string; endDay: string } | null {
+  if (frameMonths.length === 0) return null;
+  const first = monthRangeOf(frameMonths[0]);
+  const last = monthRangeOf(frameMonths[frameMonths.length - 1]);
+  if (!first || !last) return null;
+  return { startDay: first.startDay, endDay: last.endDay };
+}
+
+function lifecycleAllowedIdentities(
+  population: Population,
+  mode: 'current' | 'historical',
+  frameMonths: ReadonlyArray<string>,
+): LifecycleVerdict {
+  const allowed = new Set<string>();
+  const uncertain = new Set<string>();
+
+  if (mode === 'current') {
+    for (const [key, primary] of population.primariesByIdentity) {
+      if (normalizeEmployeeStatus(primary.status) === 'active') allowed.add(key);
+    }
+    return { allowed, uncertain };
+  }
+
+  const range = frameDayRange(frameMonths);
+  if (!range) {
+    // No resolvable frame range → fall back to the current rule.
+    return lifecycleAllowedIdentities(population, 'current', frameMonths);
+  }
+
+  for (const [key, memberIds] of population.idsByIdentity) {
+    const primary = population.primariesByIdentity.get(key);
+    if (!primary) continue;
+    const events: EmploymentEvent[] = [];
+    let earliestCreated: string | null = null;
+    for (const id of memberIds) {
+      for (const event of population.employmentEvents.get(id) ?? []) events.push(event);
+      const created = population.employeesById.get(id)?.createdAt ?? null;
+      if (created && (earliestCreated === null || created < earliestCreated)) earliestCreated = created;
+    }
+
+    if (events.length === 0) {
+      // No ledger history. Active/inactive rows carry no boundary
+      // (employed through the present). A legacy ARCHIVED row without
+      // events has no reliable date — the archivedAt stamp is the only
+      // possible boundary; without it the verdict is uncertain.
+      const status = normalizeEmployeeStatus(primary.status);
+      if (status === 'archived') {
+        const archivedDay = primary.archivedAt ? primary.archivedAt.slice(0, 10) : null;
+        const parseable = !!archivedDay && /^\d{4}-\d{2}-\d{2}$/.test(archivedDay);
+        if (!parseable) {
+          allowed.add(key);
+          uncertain.add(key);
+        } else if (archivedDay! >= range.startDay && archivedDay! <= range.endDay) {
+          // Employed through the archive day — the archive month itself.
+          allowed.add(key);
+        }
+        // archived before the frame → not employed in it (excluded).
+      } else {
+        allowed.add(key);
+      }
+      continue;
+    }
+
+    const periods: EmploymentPeriod[] = foldEmploymentPeriods(events, earliestCreated);
+    if (employmentOverlapsRange(periods, range.startDay, range.endDay)) allowed.add(key);
+  }
+  return { allowed, uncertain };
 }
 
 /**
@@ -421,12 +547,17 @@ function assessIdentity(
 export async function assessEmployeeScope(options: AssessScopeOptions): Promise<AssessScopeResult> {
   const frame = frameFor(options.endMonth);
   if (!frame) throw new Error(`risk-v2: invalid endMonth ${options.endMonth}`);
+  const populationMode = options.populationMode ?? 'current';
 
-  const population = await loadPopulation(options.endMonth, options.now, { recordScope: options.recordScope });
+  const population = await loadPopulation(options.endMonth, options.now, {
+    recordScope: options.recordScope,
+    populationMode,
+  });
   const monitoredDepartments = monitoredDepartmentsOf(population, frame.months);
+  const lifecycle = lifecycleAllowedIdentities(population, populationMode, frame.months);
 
   const assessments = new Map<string, AssessEmployeeResult>();
-  for (const key of selectTargets(population, options.onlyEmployeeIds)) {
+  for (const key of selectTargets(population, options.onlyEmployeeIds, lifecycle.allowed)) {
     const result = assessIdentity(population, key, {
       endMonth: options.endMonth,
       now: options.now,
@@ -509,16 +640,21 @@ export async function assessScopeTrend(options: {
   const population = await loadPopulation(lastEnd, options.now, {
     fromMonth: earliestEvidenceMonth(endMonths[0]),
     recordScope: options.recordScope,
+    populationMode: 'historical',
   });
-  const targets = selectTargets(population, options.onlyEmployeeIds);
 
   const frames: AssessFrameResult[] = [];
+  const currentMonth = monthKeyOfDate(options.now);
   for (const endMonth of endMonths) {
     const frame = frameFor(endMonth);
     if (!frame) throw new Error(`risk-v2: invalid endMonth ${endMonth}`);
+    // Per-frame lifecycle: the current frame assesses active employees;
+    // past frames assess everyone the ledger employed in the frame.
+    const frameMode = frame.to === currentMonth ? 'current' : 'historical';
+    const lifecycle = lifecycleAllowedIdentities(population, frameMode, frame.months);
     const monitoredDepartments = monitoredDepartmentsOf(population, frame.months);
     const assessments = new Map<string, AssessEmployeeResult>();
-    for (const key of targets) {
+    for (const key of selectTargets(population, options.onlyEmployeeIds, lifecycle.allowed)) {
       const result = assessIdentity(population, key, {
         endMonth,
         now: options.now,

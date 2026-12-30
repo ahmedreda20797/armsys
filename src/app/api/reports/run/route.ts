@@ -25,6 +25,11 @@ import { apiError, ErrorCode, internalError, logServerFailure, notFoundError, va
 import { buildReportExcel } from '@/lib/reports/excel';
 import { getRegisteredReport } from '@/lib/reports/registry';
 import { resolveReportRequest } from '@/lib/reports/scope';
+import { resolveReportPopulation, POPULATION_EXCLUSION_AR, type ReportPopulation } from '@/lib/reports/population';
+// §CLIENT-SAFE-BUNDLE — the identity PURE helpers live in identity.ts
+// (imported by client components); the DB-bound resolver is route-only.
+import { resolveReportScopeIdentity } from '@/lib/reports/identity-server';
+import { contentDispositionFor, reportFileName } from '@/lib/reports/identity';
 import { buildReportRunResponse } from '@/lib/reports/response';
 import { asScopeViewer, resolveEmployeeScopeFromDb } from '@/lib/scope/server';
 import type { ReportRunRequest } from '@/lib/reports/types';
@@ -102,12 +107,74 @@ export async function POST(request: NextRequest) {
       return validationError(resolved.error);
     }
 
-    // 4. Execute the registered runner.
+    // ── 3b. Lifecycle + eligibility population (approved §1.3/§1.2) ──
+    // ONE resolution per execution: current mode for the current month
+    // (active employees only), historical mode otherwise (the
+    // employment ledger decides; legacy rows without a reliable date
+    // are included and disclosed). The 'includeNotSubject' override is
+    // honored ONLY with the explicit 'employees' page 'override'
+    // action — fail-closed for everyone else.
+    let includeNotSubject = body.includeNotSubject === true;
+    if (includeNotSubject) {
+      const overrideCheck = await verifyPermission(request, 'employees', 'override');
+      if (!overrideCheck.allowed) {
+        return apiError(403, ErrorCode.FORBIDDEN, 'تضمين غير الخاضعين للتقييم يتطلب صلاحية التجاوز الصريحة');
+      }
+    }
+    const population = await resolveReportPopulation(resolved.value, { now: new Date(), includeNotSubject });
+
+    // ── §REPORT-IDENTITY (Part 7) — ONE resolved subject for the run:
+    //    print header, document title, Excel banner and filename all
+    //    consume THIS object, so none of them can contradict another. ──
+    const identity = await resolveReportScopeIdentity(resolved.value, population);
+    const runnerPopulation = {
+      mode: population.summary.mode,
+      eligibleIds: population.eligibleIds,
+      summary: {
+        total: population.summary.total,
+        eligible: population.summary.eligible,
+        excludedByLifecycle: population.summary.excludedByLifecycle,
+        excludedByClassification: population.summary.excludedByClassification,
+        uncertain: population.summary.uncertain,
+      },
+    };
+
+    // ── 3c. Pre-print population preview (§4C) — NO runner execution. ──
+    if (body.previewOnly === true) {
+      return NextResponse.json({
+        preview: true,
+        reportId: definition.reportId,
+        period: resolved.value.period.label,
+        scope: { employeeScope: resolved.value.employeeScope, department: resolved.value.department, team: resolved.value.team },
+        identity,
+        population: population.summary,
+        // The excluded list comes from the viewer's OWN authorized
+        // scope (scoped before resolution) — never another viewer's.
+        excluded: population.excluded.map((x) => ({
+          id: x.id,
+          name: x.name,
+          code: x.code,
+          reason: x.reason,
+          reasonLabel: POPULATION_EXCLUSION_AR[x.reason],
+        })),
+        includeNotSubject,
+      });
+    }
+
+    // 4. Execute the registered runner (population in the context —
+    //    §4E: one population drives rows, aggregates and exports).
     const runnerResult = await registered.run({
       request: body,
       resolved: resolved.value,
       actor: { userId: permCheck.user.id, role: permCheck.user.role },
+      population: runnerPopulation,
     });
+    // The population summary rides with the result into the response
+    // envelope (scope.population) for the pre-print summary and print.
+    runnerResult.population = { ...population.summary };
+    // §REPORT-IDENTITY — the resolved subject rides into the envelope
+    // (scope.identity) the same way.
+    runnerResult.identity = identity;
 
     // 5. Envelope (summary intersected with declared metrics).
     const response = buildReportRunResponse(definition, body, resolved.value, runnerResult, {
@@ -128,11 +195,15 @@ export async function POST(request: NextRequest) {
         // payload; a structural assertion (not a broad cast) keeps the
         // access type-safe.
         const locale = (body as { lang?: unknown }).lang === 'en' ? 'en' : 'ar';
-        const buffer = await buildReportExcel(definition, response as never, locale);
+        const buffer = await buildReportExcel(definition, response as never, locale, identity);
+        // §REPORT-IDENTITY (Part 7.1) — descriptive Arabic filename
+        // "report - subject - period.xlsx" (RFC 5987 encoded), never
+        // a raw reportId + timestamp.
+        const fileName = reportFileName(definition.name, identity, response.meta.period, 'xlsx');
         return new NextResponse(new Uint8Array(buffer), {
           headers: {
             'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            'Content-Disposition': `attachment; filename=${definition.reportId}_${Date.now()}.xlsx`,
+            'Content-Disposition': contentDispositionFor(fileName),
           },
         });
       }

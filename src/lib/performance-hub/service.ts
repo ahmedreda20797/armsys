@@ -26,6 +26,8 @@
 import { getAll, TTL } from '@/lib/db';
 import { isValidMonthKey } from '@/lib/month-utils';
 import { previousMonthKey, defaultKpiReportingLoaders } from '@/lib/kpi-reporting';
+import { monthKeyOfDate } from '@/lib/risk-assessment/frame';
+import { resolvePopulationFromDb, monthRangeOf } from '@/lib/organization/population-server';
 import { buildOrgIndex, findAncestorOfType } from '@/lib/organization/graph';
 import { findAncestorAtLevel } from '@/lib/organization/levels';
 import {
@@ -228,9 +230,17 @@ export async function getEmployeePerformanceHubDataset(
   let teamBenchmark: EmployeePerformanceHubDataset['teamBenchmark'] = null;
   if (input.scopeIncludes) {
     const allEmployees = await defaultKpiReportingLoaders.loadEmployees();
+    // ── Lifecycle population (approved §1.3): a team benchmark compares
+    //    against the people employed for the assessed month — archived
+    //    members leave a CURRENT comparison, yet stay in a past month
+    //    they were employed for (the employment ledger decides). ──
+    const benchmarkPopulation = await resolvePopulationFromDb(allEmployees, {
+      mode: monthKey === monthKeyOfDate(now) ? 'current' : 'historical',
+      period: monthRangeOf(monthKey) ?? undefined,
+    });
     // Team membership: employees whose nearest team ancestor (self
     // counts) IS the employee's team node — the org tree is canonical.
-    const memberIds = allEmployees
+    const memberIds = benchmarkPopulation.eligible
       .filter((e) => {
         if (!e.orgNodeId) return false;
         const memberTeam = findAncestorOfType(orgIndex, e.orgNodeId, 'team');

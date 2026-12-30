@@ -21,14 +21,50 @@ const stateOf = (items: ReturnType<typeof normalizeFollowUps>, id: string) =>
   items.find((i) => i.recordId === id)!;
 
 describe('risk-v2 evidence — Daily Follow-up (§5.3.1)', () => {
-  it('an incident-type follow-up is PENDING (uncorroborated) — it cannot verify itself', () => {
+  it('an incident-type follow-up is PENDING — it cannot verify itself (score consequence unchanged)', () => {
     const [item] = normalizeFollowUps([followUp({ id: 'fu1' })]);
     assert.equal(item.state, 'PENDING');
-    assert.equal(item.stateReason, 'UNCORROBORATED');
+    // §4 RECORD-DOCTRINE — the reason names the ACTUAL pending cause:
+    // the record IS documented internally; what is pending is the
+    // verification step, never its documentation.
+    assert.equal(item.stateReason, 'INTERNAL_PENDING_VERIFICATION');
     assert.equal(item.category, 'quality_issue');
     assert.equal(item.dimension, 'quality');
     // Severity from an unreviewed priority is flagged unverified.
     assert.equal(item.severity?.verified, false);
+  });
+
+  // ── §4 RECORD-DOCTRINE — three SEPARATE concepts ──
+  it('§4: a complete internal follow-up is "recorded — awaiting verification", NEVER "undocumented"', () => {
+    const [item] = normalizeFollowUps([
+      followUp({ id: 'fu-doc', subject: 'تأخر في الرد على العميل', detailedDescription: 'تم رصد تأخر 3 أيام' }),
+    ]);
+    assert.equal(item.state, 'PENDING');
+    assert.equal(item.stateReason, 'INTERNAL_PENDING_VERIFICATION');
+  });
+
+  it('§4: a follow-up with no employee on the record reports MISSING attribution', () => {
+    const [item] = normalizeFollowUps([followUp({ id: 'fu-noemp', employeeId: undefined })]);
+    assert.equal(item.state, 'PENDING');
+    assert.equal(item.stateReason, 'MISSING_EMPLOYEE_ATTRIBUTION');
+  });
+
+  it('§4: a follow-up with neither subject nor description reports INSUFFICIENT details', () => {
+    const [item] = normalizeFollowUps([followUp({ id: 'fu-empty', subject: '', detailedDescription: '  ' })]);
+    assert.equal(item.state, 'PENDING');
+    assert.equal(item.stateReason, 'INSUFFICIENT_INCIDENT_DETAILS');
+  });
+
+  it('§4: the absence of an external attachment NEVER changes the pending reason', () => {
+    const bare = normalizeFollowUps([followUp({ id: 'fu-bare', evidence: null, attachments: [] })])[0];
+    const withAttachment = normalizeFollowUps([followUp({ id: 'fu-att', evidence: 'https://drive/x', attachments: ['a.png'] })])[0];
+    assert.equal(bare.stateReason, 'INTERNAL_PENDING_VERIFICATION');
+    assert.equal(withAttachment.stateReason, 'INTERNAL_PENDING_VERIFICATION');
+    // Both are PENDING with weight 0 — no automatic approval, no
+    // automatic rejection, and attachments alone never make a record
+    // risk-eligible.
+    assert.equal(bare.state, 'PENDING');
+    assert.equal(withAttachment.state, 'PENDING');
   });
 
   it('cancelled and non-incident types are excluded with reasons', () => {

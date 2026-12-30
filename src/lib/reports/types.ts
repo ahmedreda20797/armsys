@@ -194,7 +194,58 @@ export interface ReportColumnSpec {
    *  'stored'  → legacy stored semantic labels (resolveStoredLabelOrVerbatim).
    *  undefined → no localization, raw value as-is. */
   localize?: 'system' | 'stored';
+  /**
+   * §TECHNICAL-IDENTIFIERS (Part 6) — declarative business presentation
+   * of a cell on EVERY surface (screen, Excel, print). The runner row
+   * keeps its machine value; this says how to SHOW it:
+   *   'boolean'        → true/false → نعم/لا (never the literal boolean)
+   *   'link-ref'       → an internal record reference → a readable label,
+   *                      never the raw database id
+   *   'scheme-version' → "v{n}" (version as a business label)
+   * `resolveCellDisplayValue` is the ONE resolver; no surface may
+   * re-implement these.
+   */
+  present?: 'boolean' | 'link-ref' | 'scheme-version';
 }
+
+/**
+ * §METRIC-DEFINITIONS — what kind of number a metric is. Reports must
+ * say whether a value is a measured result, a derived index, a plain
+ * count, a percentage or a comparison, so two different metrics can
+ * never be presented as if they were the same thing (Part 3.1).
+ */
+export type ReportMetricKind =
+  /** An actually measured result from the canonical engine/store. */
+  | 'result'
+  /** A derived position/score (e.g. risk index) — never a probability. */
+  | 'index'
+  /** A number of records/employees. */
+  | 'count'
+  /** A share of a whole (0–100). */
+  | 'percent'
+  /** A duration. */
+  | 'duration'
+  /** A sum of money. */
+  | 'amount'
+  /** A change versus a comparable prior value. */
+  | 'comparison';
+
+/**
+ * §METRIC-DEFINITIONS — the availability state of one metric value.
+ * Preserves the distinctions Part 3.3 requires: a calculated zero is
+ * NOT the same as "not measurable", and missing data is never zero.
+ */
+export type ReportMetricAvailability =
+  /** A real value was computed (may legitimately be 0). */
+  | 'AVAILABLE'
+  /** Nothing to measure it over (e.g. no resolved records for an average). */
+  | 'NOT_MEASURABLE'
+  /** Too little data to compute a trustworthy value. */
+  | 'INSUFFICIENT_DATA'
+  /** The period/evaluation is not finalized yet. */
+  | 'PENDING'
+  /** The metric does not apply to this scope/population. */
+  | 'NOT_APPLICABLE';
 
 /** One summary/aggregate metric a report can expose. */
 export interface ReportMetricSpec {
@@ -204,6 +255,20 @@ export interface ReportMetricSpec {
   source?: MetricSource;
   /** Unit for display/export (e.g. 'days', 'EGP', 'count', '%'). */
   unit?: 'days' | 'EGP' | 'count' | 'percent' | 'points' | 'minutes' | (string & {});
+  /**
+   * §METRIC-DEFINITIONS — the ONE authoritative definition of this
+   * metric, shared by every report that declares the same metricId.
+   * Business-facing text; shown as the metric's tooltip/explanation.
+   */
+  definition?: string;
+  /** §METRIC-DEFINITIONS — what kind of number this is. */
+  kind?: ReportMetricKind;
+  /**
+   * §METRIC-DEFINITIONS — the canonical calculation source in words
+   * (engine + inputs + period basis). Required by the contract when
+   * `origin === 'canonical'`; `validateReportDefinition` enforces it.
+   */
+  calculation?: string;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -287,6 +352,18 @@ export interface ReportRunRequest {
   team?: string | null;
   /** Employee name/code search — normalized substring (§1). */
   search?: string | null;
+  /**
+   * §1.2/§5 — include employees classified 'not_subject' in the
+   * assessment population. The run route honors this ONLY with the
+   * explicit 'employees' page 'override' action (fail-closed).
+   */
+  includeNotSubject?: boolean;
+  /**
+   * §4C — population-preview mode: resolves authorization + scope +
+   * the lifecycle/eligibility population and returns its summary
+   * WITHOUT executing the runner (the pre-print configuration step).
+   */
+  previewOnly?: boolean;
   /** Additional domain filters (category/status/severity/archived/…). */
   filters?: Record<string, string | number | boolean>;
 }
@@ -314,14 +391,72 @@ export interface ReportScopeInfo {
   department?: string | null;
   /** Effective permission the execution was authorized under. */
   grantedBy: { pageId: string; action: string };
+  /** §4C — the resolved population the rows were computed over. */
+  population?: {
+    mode: 'current' | 'historical';
+    total: number;
+    eligible: number;
+    excludedByLifecycle: number;
+    excludedByClassification: number;
+    uncertain: number;
+  };
+  /**
+   * §REPORT-IDENTITY — the resolved scope as a displayable identity
+   * (who/what this report is about), set by the unified route. Drives
+   * the print header, the document title, filenames and the Excel
+   * banner from ONE object, so none of them can contradict another.
+   */
+  identity?: ReportScopeIdentity;
+}
+
+/**
+ * §REPORT-IDENTITY — the single resolved subject of a report run.
+ * `kind` decides how it is rendered; the fields are authoritative
+ * values resolved server-side (never re-derived client-side).
+ */
+export interface ReportScopeIdentity {
+  /** One employee, a named group, or the whole company. */
+  kind: 'employee' | 'department' | 'team' | 'manager' | 'selection' | 'company';
+  /** Primary display name (employee name, department, team, manager name, company). */
+  name: string | null;
+  /** Employee code when kind === 'employee'. */
+  code?: string | null;
+  department?: string | null;
+  team?: string | null;
+  position?: string | null;
+  /** Company display name (nearest company ancestor / the company scope). */
+  company?: string | null;
+  /** Number of employees the rows were actually computed over. */
+  employeeCount?: number;
+  /** True when exactly one employee is the subject. */
+  single: boolean;
 }
 
 /** Shape returned by every report runner (before the envelope wraps it). */
 export interface ReportRunnerResult<TRow = Record<string, unknown>> {
   rows: TRow[];
+  /**
+   * Aggregate values keyed by metricId. A metric with NO real value
+   * must be OMITTED here and declared in `metricAvailability` instead
+   * — never written as 0 (§3.3 / safeguard 6: missing ≠ zero).
+   */
   summary: Record<string, number>;
+  /**
+   * §METRIC-DEFINITIONS — why a declared metric has no value. The
+   * envelope turns each entry into an explicit `summary: null` +
+   * `metricAvailability` echo so screen, print and Excel all say
+   * "not measurable" rather than implying a zero.
+   */
+  metricAvailability?: Partial<Record<string, ReportMetricAvailability>>;
   hasData: boolean;
   dataMode: ReportDataModeInfo;
+  /**
+   * §REPORT-IDENTITY — optional subject enrichment the runner knows
+   * first-hand (e.g. the single employee's position/company). Merged
+   * over the route's resolved scope identity by the route before the
+   * envelope builds.
+   */
+  identity?: ReportScopeIdentity;
   /**
    * §REPORT-ANALYTICS — optional structured analytical payload beyond
    * rows+summary (executive dashboard, distributions, insights…).
@@ -330,6 +465,19 @@ export interface ReportRunnerResult<TRow = Record<string, unknown>> {
    * re-derives report conclusions from rows.
    */
   analytics?: Record<string, unknown>;
+  /**
+   * §4C — the resolved population summary (set by the unified route;
+   * rides into response.scope.population for the pre-print summary
+   * and the print header).
+   */
+  population?: {
+    mode: 'current' | 'historical';
+    total: number;
+    eligible: number;
+    excludedByLifecycle: number;
+    excludedByClassification: number;
+    uncertain: number;
+  };
 }
 
 /** Predictable per-execution metadata header (spec §22). */
@@ -358,9 +506,31 @@ export interface ReportRunResponse<TRow = Record<string, unknown>> {
   filters: Record<string, unknown>;
   hasData: boolean;
   rows: TRow[];
-  /** Aggregate totals keyed by ReportMetricSpec.metricId. */
-  summary: Record<string, number>;
+  /**
+   * Aggregate totals keyed by ReportMetricSpec.metricId. A declared
+   * metric with no real value is present as `null` (see
+   * `metricAvailability`) — never as a fabricated 0.
+   */
+  summary: Record<string, number | null>;
+  /**
+   * §METRIC-DEFINITIONS — availability of every declared metric that
+   * has no value this run (metricId → state). Absent/empty = every
+   * declared metric with data is AVAILABLE.
+   */
+  metricAvailability?: Partial<Record<string, ReportMetricAvailability>>;
+  /** §METRIC-DEFINITIONS — resolved definitions for the declared metrics. */
+  metricDefinitions?: Record<string, ReportMetricDefinitionResolved>;
   scope: ReportScopeInfo;
   /** §REPORT-ANALYTICS — runner-built analytical payload (optional). */
   analytics?: Record<string, unknown>;
+}
+
+/** §METRIC-DEFINITIONS — one metric's authoritative definition as shipped to consumers. */
+export interface ReportMetricDefinitionResolved {
+  label: string;
+  definition: string;
+  kind: ReportMetricKind;
+  unit: string | null;
+  calculation: string | null;
+  origin: ReportMetricOrigin;
 }

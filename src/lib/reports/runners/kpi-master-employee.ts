@@ -26,6 +26,7 @@ import type { KpiReportRow } from '@/lib/kpi-reporting';
 import type { QualityObservation } from '@/types/quality-kpi';
 import { classifyEvidence } from '@/lib/quality-observations/evidence';
 import type { ResolvedReportRequest } from '../scope';
+import type { ReportRunnerContext } from '../registry';
 import type { ReportDataModeInfo, ReportRunnerResult } from '../types';
 
 // ─────────────────────────────────────────────────────────────
@@ -60,12 +61,29 @@ export interface KpiMasterEmployeeRow {
 
 const round = (n: number) => Math.round(n * 100) / 100;
 
-function scopeLimitOf(resolved: ResolvedReportRequest): ReadonlyArray<string> | null {
-  switch (resolved.employeeScope.mode) {
-    case 'single': return [resolved.employeeScope.employeeId];
-    case 'multiple': return resolved.employeeScope.employeeIds;
-    default: return null;
-  }
+/**
+ * The employee allow-list handed to the canonical KPI engine.
+ * §4E — with a resolved population (lifecycle + eligibility gate,
+ * §1.3/§1.2) the limit is the request's selection INTERSECTED with the
+ * eligible set (an 'all' selection → the whole eligible set), so the
+ * engine computes over exactly the resolved population and nothing
+ * wider. Without a population (direct legacy invocation) the limit is
+ * the request's own selection, unchanged.
+ */
+function scopeLimitOf(
+  resolved: ResolvedReportRequest,
+  population?: ReportRunnerContext['population'],
+): ReadonlyArray<string> | null {
+  const requested: ReadonlyArray<string> | null = (() => {
+    switch (resolved.employeeScope.mode) {
+      case 'single': return [resolved.employeeScope.employeeId];
+      case 'multiple': return resolved.employeeScope.employeeIds;
+      default: return null;
+    }
+  })();
+  if (!population) return requested;
+  if (requested === null) return [...population.eligibleIds];
+  return requested.filter((id) => population.eligibleIds.has(id));
 }
 
 /** The evidence value a business user should see: the real URL or text. */
@@ -92,6 +110,7 @@ function deductionLine(obs: QualityObservation): string {
  */
 export async function runKpiMasterEmployeeReport(
   resolved: ResolvedReportRequest,
+  population?: ReportRunnerContext['population'],
 ): Promise<ReportRunnerResult<KpiMasterEmployeeRow>> {
   const monthKey = resolved.period.monthKeys?.[0];
   if (!monthKey) {
@@ -113,7 +132,7 @@ export async function runKpiMasterEmployeeReport(
       now: new Date(),
       filters: {
         department: resolved.department ?? undefined,
-        scopeLimit: scopeLimitOf(resolved),
+        scopeLimit: scopeLimitOf(resolved, population),
         includeArchived,
       },
     }),

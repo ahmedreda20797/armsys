@@ -27,6 +27,7 @@ import { formatInteger, formatMonthKey } from '@/lib/i18n/format';
 import type { Locale } from '@/lib/i18n/dictionary';
 import type {
   TraceIncident,
+  TraceRecordSummaries,
   V2CountSummary,
   V2DimensionRow,
   V2EmployeeRow,
@@ -43,6 +44,73 @@ import type {
   RiskDimension,
   RiskSource,
 } from '@/lib/risk-assessment/types';
+import { categoryLabel, capaIssueCategoryLabel, capaRootCauseLabel, sourceLabel } from '@/lib/risk-assessment/presentation';
+
+// ─────────────────────────────────────────────────────────────
+//  §1.4 presentation — raw ids / keys never render as labels
+//
+//  The server resolves labels AFTER the restricted-source projection
+//  and ships them beside every key (`categoryLabel`, `rootCauseLabel`,
+//  `*Label` on record summaries). The client NEVER resolves a key the
+//  server did not label — a missing label means a restricted source,
+//  so the raw key must not be printed either.
+// ─────────────────────────────────────────────────────────────
+
+/** Business label of a category key — server label, else a readable fallback (never the raw key). */
+function shownCategory(incident: TraceIncident, locale?: Locale): string {
+  const key = incident.scenarioCategory ?? incident.category;
+  const serverLabel = incident.scenarioCategory === incident.category ? incident.categoryLabel : undefined;
+  return serverLabel ?? categoryLabel(key, locale);
+}
+
+/** Summary table of each source inside the trace response's `records`. */
+const SUMMARY_TABLE_OF: Partial<Record<RiskSource, keyof TraceRecordSummaries>> = {
+  followUp: 'followUps',
+  observation: 'observations',
+  qualityDeduction: 'qualityDeductions',
+  hrDeduction: 'hrDeductions',
+  complaint: 'complaints',
+  capa: 'capaCases',
+};
+
+/**
+ * The display title of a traced record: its summary (resolved
+ * server-side) → a localized "Source — day" fallback. The database id
+ * is NEVER shown as a title (§1.4).
+ */
+function recordTitle(
+  source: RiskSource,
+  recordId: string,
+  day: string | null | undefined,
+  records: TraceRecordSummaries | null | undefined,
+  locale?: Locale,
+): string {
+  const table = records && SUMMARY_TABLE_OF[source];
+  const summary = table ? (records[table] as Array<Record<string, unknown>>).find((r) => r.id === recordId) : undefined;
+  const summaryTitle = summary ? summaryTitleOf(source, summary, locale) : null;
+  return summaryTitle ?? `${SOURCE_LABEL[source]?.[locale === 'en' ? 1 : 0] ?? sourceLabel(source, locale)} — ${day ?? '—'}`;
+}
+
+function summaryTitleOf(source: RiskSource, summary: Record<string, unknown>, locale?: Locale): string | null {
+  const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const day = text(summary.date) ?? text(summary.observationDate) ?? text(summary.deductionDate) ?? text(summary.createdAt)?.slice(0, 10);
+  switch (source) {
+    case 'followUp':
+      return text(summary.subject) ?? sourceLabel(source, locale);
+    case 'observation':
+      return text(summary.categoryLabel) ?? sourceLabel(source, locale);
+    case 'qualityDeduction':
+      return text(summary.description) ?? text(summary.typeLabel) ?? sourceLabel(source, locale);
+    case 'hrDeduction':
+      return text(summary.reason) ?? text(summary.typeLabel) ?? sourceLabel(source, locale);
+    case 'complaint':
+      return text(summary.title) ?? text(summary.complaintTypeLabel) ?? sourceLabel(source, locale);
+    case 'capa':
+      return text(summary.title) ?? sourceLabel(source, locale);
+    default:
+      return null;
+  }
+}
 
 // ─────────────────────────────────────────────────────────────
 //  Enum labels — application-owned system vocabulary
@@ -112,7 +180,12 @@ const SOURCE_LABEL: Record<RiskSource, [string, string]> = {
 
 /** Why a record is pending / excluded — [ar, en] pairs; unknown codes render raw. */
 const REASON_LABEL: Record<string, [string, string]> = {
-  UNCORROBORATED: ['متابعة غير مدعومة بسجل موثق', 'Follow-up without a verified companion record'],
+  // §4 RECORD-DOCTRINE — a follow-up is a documented internal record;
+  // attachments are supporting evidence, never a condition.
+  UNCORROBORATED: ['متابعة داخلية مسجلة — بانتظار التحقق', 'Internal follow-up recorded — awaiting verification'],
+  INTERNAL_PENDING_VERIFICATION: ['متابعة داخلية مسجلة — بانتظار التحقق', 'Internal follow-up recorded — awaiting verification'],
+  MISSING_EMPLOYEE_ATTRIBUTION: ['لا يوجد موظف محدد على السجل', 'Missing employee attribution'],
+  INSUFFICIENT_INCIDENT_DETAILS: ['تفاصيل الحادثة غير كافية', 'Insufficient incident details'],
   CANCELLED: ['متابعة ملغاة', 'Cancelled'],
   NON_INCIDENT_TYPE: ['نوع تطويري/إيجابي — ليست حادثة', 'Development/positive type — not an incident'],
   AWAITING_APPROVAL: ['بانتظار الاعتماد', 'Awaiting approval'],
@@ -348,14 +421,15 @@ export function V2EmployeeAssessmentCard({ row }: { row: V2EmployeeRow }) {
           </div>
         )}
 
-        {/* Dimensions — canonical classification per dimension. */}
-        {row.dimensions.length > 0 && (
-          <div className="space-y-1">
-            {row.dimensions.map((d) => (
-              <DimensionRow key={d.dimension} row={d} locale={locale} />
-            ))}
-          </div>
-        )}
+        {/* §1.1 — the COMPLETE five-dimension set, one explicit state
+            each. A missing scenario is never "no risk": states derive
+            from actual evidence + coverage facts, and the overall
+            classification above stays canonical. */}
+        <div className="space-y-1">
+          {(row.dimensionStates ?? []).map((d) => (
+            <DimensionStateRow key={d.dimension} row={d} locale={locale} />
+          ))}
+        </div>
 
         {/* Source-derived indicators. */}
         <div className="flex flex-wrap gap-2 text-[10px] text-slate-400 pt-1 border-t border-slate-700/30">
@@ -385,6 +459,65 @@ function DimensionRow({ row, locale }: { row: V2DimensionRow; locale?: Locale })
   );
 }
 
+/** The four approved dimension states — badge + explanation text. */
+const DIMENSION_STATE_LABEL: Record<string, [string, string]> = {
+  ASSESSED_WITH_RISK: ['مُقيَّم بخطر', 'Assessed with risk'],
+  NO_IDENTIFIED_RISK: ['لا توجد مخاطر محددة', 'No identified risk'],
+  PENDING_VERIFICATION: ['بانتظار التحقق', 'Pending verification'],
+  INSUFFICIENT_DATA: ['بيانات غير كافية', 'Insufficient data'],
+};
+
+const DIMENSION_STATE_HINT: Record<string, [string, string]> = {
+  ASSESSED_WITH_RISK: ['حوادث موثقة نشطة في هذه الفئة', 'Active verified incidents in this dimension'],
+  NO_IDENTIFIED_RISK: ['تغطية منهجية دون حوادث موثقة — وليست صفر خطر', 'Systematic coverage with no verified incidents — not zero risk'],
+  PENDING_VERIFICATION: ['سجلات غير محسومة بانتظار التحقق', 'Unresolved records await verification'],
+  INSUFFICIENT_DATA: ['لا توجد تغطية منهجية كافية لهذا البعد', 'No systematic coverage for this dimension'],
+};
+
+const DIMENSION_STATE_CLASS: Record<string, string> = {
+  ASSESSED_WITH_RISK: '',
+  NO_IDENTIFIED_RISK: 'text-emerald-300',
+  PENDING_VERIFICATION: 'text-amber-300',
+  INSUFFICIENT_DATA: 'text-slate-500',
+};
+
+function stateBadgeClass(state: string, classification: RiskClassification | null): { bg: string; color: string; border: string } {
+  if (state === 'ASSESSED_WITH_RISK' && classification) {
+    const c = classColor(classification);
+    return { bg: c.bg, color: c.color, border: c.border };
+  }
+  switch (state) {
+    case 'NO_IDENTIFIED_RISK': return { bg: 'bg-emerald-500/10', color: 'text-emerald-300', border: 'border-emerald-500/25' };
+    case 'PENDING_VERIFICATION': return { bg: 'bg-amber-500/10', color: 'text-amber-200', border: 'border-amber-500/25' };
+    default: return { bg: 'bg-slate-800/60', color: 'text-slate-400', border: 'border-slate-700/50' };
+  }
+}
+
+/** One dimension display row — state badge + counts + why. */
+function DimensionStateRow({ row, locale }: { row: import('@/lib/risk-assessment/dimension-display').DimensionDisplayRow; locale?: Locale }) {
+  const badge = stateBadgeClass(row.state, row.classification);
+  return (
+    <div className="flex items-center justify-between py-1 px-2 rounded-lg bg-slate-800/50" title={label(locale, DIMENSION_STATE_HINT[row.state])}>
+      <span className="text-slate-300 text-xs">{label(locale, DIMENSION_LABEL[row.dimension])}</span>
+      <span className="flex items-center gap-1.5">
+        {row.pendingCount > 0 && row.state !== 'PENDING_VERIFICATION' && (
+          <span className="text-[10px] text-amber-300">⚠ {formatInteger(row.pendingCount, locale)}</span>
+        )}
+        {row.state === 'ASSESSED_WITH_RISK' && row.scenarioCount > 0 && (
+          <span className="text-slate-600 text-[10px]">×{formatInteger(row.scenarioCount, locale)}</span>
+        )}
+        {row.state === 'ASSESSED_WITH_RISK' ? (
+          <V2ClassificationBadge classification={row.classification} index={row.index} locale={locale} />
+        ) : (
+          <span className={`inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] ${badge.bg} ${badge.color} ${badge.border}`}>
+            {label(locale, DIMENSION_STATE_LABEL[row.state])}
+          </span>
+        )}
+      </span>
+    </div>
+  );
+}
+
 // ─────────────────────────────────────────────────────────────
 //  Trace evidence — WHY the assessment is what it is
 // ─────────────────────────────────────────────────────────────
@@ -395,13 +528,57 @@ function weightLabel(weight: number, locale?: Locale): string {
   return translateUITextSafe('مُنسب لغير الموظف', locale);
 }
 
-function IncidentLine({ incident, locale }: { incident: TraceIncident; locale?: Locale }) {
+/** SPA page id each source record lives on (the destination revalidates authorization). */
+const SOURCE_PAGE_ID: Record<RiskSource, string> = {
+  followUp: 'followUps',
+  observation: 'observations',
+  qualityDeduction: 'quality',
+  hrDeduction: 'hrDeductions',
+  attendance: 'attendance',
+  complaint: 'complaints',
+  capa: 'capa',
+};
+
+/**
+ * "View Source Record" — navigates to the record's module. The
+ * destination page re-checks permission + scope itself (the same gates
+ * as any manual navigation), so a link can never widen access; a
+ * deleted record simply opens the module without a highlight.
+ */
+function ViewSourceButton({ source, recordId }: { source: RiskSource; recordId: string }) {
+  const { locale } = useLanguage();
+  const onClick = () => {
+    void import('@/lib/store').then(({ useAppStore }) => {
+      useAppStore.getState().navigateTo(SOURCE_PAGE_ID[source], recordId, { highlightId: recordId });
+    });
+  };
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="text-[9px] text-brand-300 hover:text-brand-200 underline underline-offset-2 shrink-0"
+    >
+      {locale === 'en' ? 'View source record' : 'عرض السجل المصدر'}
+    </button>
+  );
+}
+
+function IncidentLine({
+  incident,
+  locale,
+  records,
+}: {
+  incident: TraceIncident;
+  locale?: Locale;
+  /** Server-resolved record summaries (presentation labels + titles). */
+  records?: TraceRecordSummaries | null;
+}) {
   return (
     <div className="rounded-md border border-slate-700/40 bg-slate-800/40 px-2.5 py-1.5">
       <div className="flex items-center justify-between gap-2 text-[11px]">
         <span className="text-slate-300">
           {incident.isoDay ?? '—'}
-          <span className="text-slate-500"> · {incident.scenarioCategory ?? incident.category}</span>
+          <span className="text-slate-500"> · {shownCategory(incident, locale)}</span>
         </span>
         <span className="flex items-center gap-1.5 shrink-0">
           <span className={`text-[10px] ${incident.weight > 0 ? 'text-slate-300' : 'text-slate-500'}`}>
@@ -416,15 +593,17 @@ function IncidentLine({ incident, locale }: { incident: TraceIncident; locale?: 
       </div>
       <div className="flex flex-wrap gap-1 mt-1">
         {incident.members.map((m) => (
-          <span key={m.key} className="inline-flex items-center gap-1 rounded bg-slate-900/60 px-1.5 py-0.5 text-[9px] text-slate-400" dir="ltr">
-            {translateUITextSafe(SOURCE_LABEL[m.source]?.[0] ?? m.source, locale)}
-            <span className="text-slate-600">{m.recordId}</span>
+          <span key={m.key} className="inline-flex items-center gap-1.5 rounded bg-slate-900/60 px-1.5 py-0.5 text-[9px] text-slate-400">
+            {/* §1.4 — the record's TITLE, never its database id. */}
+            <span className="text-slate-300 truncate max-w-[220px]">{recordTitle(m.source, m.recordId, incident.isoDay, records, locale)}</span>
+            <span className="text-slate-600">· {translateUITextSafe(SOURCE_LABEL[m.source]?.[0] ?? m.source, locale)}</span>
             {m.state === 'EXCLUDED' && m.stateReason && (
               <span className="text-slate-600">({translateUITextSafe(REASON_LABEL[m.stateReason]?.[0] ?? m.stateReason, locale)})</span>
             )}
             {m.legacyNoApproval && (
               <span className="text-amber-400/70" title={translateUITextSafe('سجل قديم دون حدث اعتماد', locale)}>⏣</span>
             )}
+            <ViewSourceButton source={m.source} recordId={m.recordId} />
           </span>
         ))}
       </div>
@@ -475,7 +654,7 @@ export function V2TraceEvidenceSection({ v2 }: { v2: V2TraceAssessment }) {
         ) : (
           <div className="space-y-1">
             {evidence.included.map((incident) => (
-              <IncidentLine key={incident.key} incident={incident} locale={locale} />
+              <IncidentLine key={incident.key} incident={incident} locale={locale} records={v2.records} />
             ))}
           </div>
         )}
@@ -506,9 +685,16 @@ export function V2TraceEvidenceSection({ v2 }: { v2: V2TraceAssessment }) {
           </p>
           <div className="space-y-1">
             {evidence.pending.slice(0, 6).map((p) => (
-              <div key={p.key} className="flex items-center justify-between rounded bg-amber-500/5 border border-amber-500/15 px-2 py-1 text-[10px]">
-                <span className="text-amber-200/90">{translateUITextSafe(SOURCE_LABEL[p.source]?.[0] ?? p.source, locale)} · {p.recordId}</span>
-                <span className="text-slate-500">{translateUITextSafe(REASON_LABEL[p.reason]?.[0] ?? p.reason, locale)}</span>
+              <div key={p.key} className="flex items-center justify-between gap-2 rounded bg-amber-500/5 border border-amber-500/15 px-2 py-1 text-[10px]">
+                {/* §1.4 — title + day, never the database id. */}
+                <span className="text-amber-200/90 truncate">
+                  {recordTitle(p.source, p.recordId, p.isoDay, v2.records, locale)}
+                  <span className="text-slate-500"> · {translateUITextSafe(SOURCE_LABEL[p.source]?.[0] ?? p.source, locale)}{p.isoDay ? ` · ${p.isoDay}` : ''}</span>
+                </span>
+                <span className="flex items-center gap-1.5 shrink-0">
+                  <span className="text-slate-500">{translateUITextSafe(REASON_LABEL[p.reason]?.[0] ?? p.reason, locale)}</span>
+                  <ViewSourceButton source={p.source} recordId={p.recordId} />
+                </span>
               </div>
             ))}
           </div>
@@ -601,8 +787,9 @@ export function V2OrganizationalCard({ v2 }: { v2: V2ListAssessment }) {
               {org.processView.slice(0, 8).map((g, i) => (
                 <div key={`${g.category}|${g.rootCause ?? ''}|${i}`} className="flex items-center justify-between rounded bg-slate-800/40 px-2 py-1 text-[10px]">
                   <span className="text-slate-300 truncate">
-                    {g.category}
-                    {g.rootCause ? <span className="text-slate-600"> · {g.rootCause}</span> : null}
+                    {/* §1.4 — resolved labels; raw CAPA keys never render. */}
+                    {g.categoryLabel ?? categoryLabel(g.category, locale)}
+                    {g.rootCause ? <span className="text-slate-600"> · {g.rootCauseLabel ?? capaRootCauseLabel(g.rootCause, locale)}</span> : null}
                   </span>
                   <span className="text-slate-400 shrink-0">
                     ×{formatInteger(g.incidentCount, locale)}

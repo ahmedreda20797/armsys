@@ -73,8 +73,16 @@ export type EvidenceState =
 
 /** Why a record is PENDING / EXCLUDED — stable reason codes for the UI. */
 export type EvidenceReason =
-  // follow-ups
+  // follow-ups — §4 RECORD-DOCTRINE (Strategic Reporting Upgrade):
+  // a Daily Follow-up IS a documented internal record; external
+  // attachments are SUPPORTING evidence, never a condition for
+  // recognizing the record. Pending reasons state the ACTUAL cause —
+  // never "unsupported/undocumented". UNCORROBORATED is retained for
+  // historical snapshots that already carry it.
   | 'UNCORROBORATED'
+  | 'INTERNAL_PENDING_VERIFICATION'
+  | 'MISSING_EMPLOYEE_ATTRIBUTION'
+  | 'INSUFFICIENT_INCIDENT_DETAILS'
   | 'CANCELLED'
   | 'NON_INCIDENT_TYPE'
   // deductions
@@ -246,7 +254,14 @@ export interface ScenarioResult {
   severity: Severity;
   /** Likelihood before modifiers. */
   baseLikelihood: Likelihood;
-  appliedModifiers: Array<{ id: ModifierId; effect: 1 | -1; detail: string }>;
+  appliedModifiers: Array<{
+    id: ModifierId;
+    effect: 1 | -1;
+    /** Business-facing reason — NO record ids (approved §1.4). */
+    detail: string;
+    /** Internal traceability — the CAPA records behind the modifier. */
+    capaIds?: string[];
+  }>;
   likelihood: Likelihood;
   classification: RiskClassification;
   index: number;
@@ -374,6 +389,13 @@ export interface EmployeeRiskAssessment {
   recommendations: string[];
   /** Which sources were readable for this frame (§7.2 coverage inputs). */
   sourcesStatus: Partial<Record<RiskSource, 'available' | 'unavailable' | 'no_data'>>;
+  /**
+   * Systematic-coverage facts (§7.2) — viewer-INDEPENDENT facts about
+   * whether the expected sources produced data for this frame. They
+   * distinguish "no identified risk" from "insufficient data" in the
+   * dimension display (§1.1) and never carry restricted-source detail.
+   */
+  coverage: { attendance: boolean; kpi: boolean };
 }
 
 /** The full evidence set the engine consumed (for trace/audit responses). */

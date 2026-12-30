@@ -104,7 +104,13 @@ export const TREND_AR: Record<TrendDirection, string> = {
 };
 
 export const EVIDENCE_REASON_AR: Record<EvidenceReason, string> = {
-  UNCORROBORATED: 'متابعة غير مدعومة بسجل موثق',
+  // §4 RECORD-DOCTRINE — precise, understandable pending reasons. A
+  // follow-up is a documented INTERNAL record; attachments are
+  // supporting evidence, not a condition.
+  UNCORROBORATED: 'متابعة داخلية مسجلة — بانتظار التحقق',
+  INTERNAL_PENDING_VERIFICATION: 'متابعة داخلية مسجلة — بانتظار التحقق',
+  MISSING_EMPLOYEE_ATTRIBUTION: 'لا يوجد موظف محدد على السجل',
+  INSUFFICIENT_INCIDENT_DETAILS: 'تفاصيل الحادثة غير كافية',
   CANCELLED: 'متابعة ملغاة',
   NON_INCIDENT_TYPE: 'نوع تطويري/إيجابي — ليست حادثة',
   AWAITING_APPROVAL: 'بانتظار الاعتماد',

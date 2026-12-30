@@ -75,11 +75,19 @@ export const DOMAIN_DEPENDENCIES: Record<MutationDomain, readonly (readonly stri
 
   // Employee create/update/delete: headcount feeds Home; the org tree
   // counts employees; the subject's 360 changes.
+  // §1.3/§1.2 — archive/restore and assessment-classification changes
+  // also move the employee between the CURRENT and HISTORICAL report
+  // populations and the KPI / Performance Hub team benchmarks, so those
+  // derived surfaces refresh with the employee record. Report RUN
+  // caches re-resolve their population on the next run (prefix match).
   employees: [
     ['employees'],
     ['home', 'stats'],
     ['organization'],
     ['riskCenter'],
+    ['kpi', 'dashboard'],
+    ['reports', 'run'],
+    ['reports', 'filter-options'],
   ],
 
   // Org moves already refresh employees+organization (preserved).

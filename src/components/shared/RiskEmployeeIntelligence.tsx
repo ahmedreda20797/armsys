@@ -18,7 +18,9 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Loader2, TrendingUp, TrendingDown, Minus, Eye, History, Printer, ShieldQuestion } from 'lucide-react';
 import { T } from '@/lib/i18n/T';
+import { translateUIText } from '@/lib/i18n/ui-text';
 import { useLanguage } from '@/lib/i18n/language-context';
+import type { Locale } from '@/lib/i18n/dictionary';
 import { formatInteger, formatMonthKey } from '@/lib/i18n/format';
 import { useRiskTrend, useRiskTrace } from '@/hooks/use-queries';
 import { openPrintReport } from '@/components/print/print-report-store';
@@ -56,6 +58,24 @@ const FACTOR_AR: Record<string, string> = {
   overdueCapa: 'كابا متأخرة',
   criticalCapa: 'كابا حرجة',
   reopenedCapa: 'كابا معاد فتحها',
+};
+
+/** CAPA status label for the trace's CAPA rows (§1.4 — no raw status keys). */
+const CAPA_STATUS_AR: Record<string, string> = {
+  open: 'مفتوحة',
+  investigation: 'تحقيق',
+  root_cause_analysis: 'تحليل السبب الجذري',
+  corrective_action: 'الإجراء التصحيحي',
+  preventive_action: 'الإجراء الوقائي',
+  verification: 'التحقق',
+  closed: 'مغلقة',
+  rejected: 'مرفوضة',
+  reopened: 'أُعيد فتحها',
+};
+const capaStatusLabel = (status: string | null | undefined, locale?: Locale): string => {
+  if (!status) return '—';
+  const ar = CAPA_STATUS_AR[status];
+  return ar ? translateUIText(ar, locale) : status;
 };
 
 interface TrendMonth {
@@ -254,8 +274,11 @@ export function RiskEmployeeIntelligence({
                         </span>
                       </div>
                       {recs.length > 0 && (
-                        <p className="text-[9px] text-slate-600 mt-0.5" dir="ltr">
-                          {recs.slice(0, 6).join(' · ')}{recs.length > 6 ? ` +${recs.length - 6}` : ''}
+                        /* §1.4 — the number of source records, not their
+                           database ids (the v2 trace above lists each
+                           record by title with its navigation link). */
+                        <p className="text-[9px] text-slate-600 mt-0.5">
+                          {formatInteger(recs.length, locale)} <T>سجل مصدري</T>
                         </p>
                       )}
                     </div>
@@ -287,8 +310,11 @@ export function RiskEmployeeIntelligence({
                 <div className="space-y-1">
                   {trace.records.capaCases.slice(0, 5).map((c: any) => (
                     <div key={c.id} className="flex items-center justify-between gap-2 rounded bg-slate-800/30 px-2 py-1 text-[10px]">
-                      <span className="text-slate-300 truncate">{c.title || c.id}</span>
-                      <span className="text-slate-600 shrink-0">{c.status}{c.correctiveDueDate ? ` · ${c.correctiveDueDate}` : ''}</span>
+                      {/* §1.4 — title or a localized fallback, never the id; status via its label. */}
+                      <span className="text-slate-300 truncate">
+                        {c.title || translateUIText('إجراء تصحيحي — كابا', locale)}
+                      </span>
+                      <span className="text-slate-600 shrink-0">{capaStatusLabel(c.status, locale)}{c.correctiveDueDate ? ` · ${c.correctiveDueDate}` : ''}</span>
                     </div>
                   ))}
                 </div>

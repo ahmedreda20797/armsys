@@ -2,9 +2,10 @@
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api-fetch';
-import { useCallback } from 'react';
+import { useCallback, useMemo } from 'react';
 import type { CAPACase } from '@/types';
 import type { OrgAssignmentNode } from '@/lib/organization/assignment';
+import { filterCurrentEmployees } from '@/lib/organization/employee-status';
 import { queryKeys } from '@/lib/cache/query-keys';
 import { freshnessFor } from '@/lib/cache/cache-policy';
 import { invalidateDomain, invalidateDomains, REFRESH_ALL_DOMAINS, type MutationDomain } from '@/lib/cache/invalidation';
@@ -44,6 +45,25 @@ export function useEmployees(enabled = true) {
     gcTime: freshnessFor('employees').gcTime,
     enabled,
   });
+}
+
+/**
+ * CURRENT employees — the population for selectors, pickers and
+ * current operational views (approved §1.3). Archived/inactive
+ * employees never appear here the moment they are archived. Derived
+ * from the SAME cached `employees` query (no extra read): a name
+ * LOOKUP over historical records must still use `useEmployees`, since
+ * historical rows keep pointing at archived employees.
+ */
+export function useCurrentEmployees(enabled = true) {
+  const query = useEmployees(enabled);
+  return useMemo(
+    () => ({
+      ...query,
+      data: query.data ? filterCurrentEmployees(query.data) : query.data,
+    }),
+    [query.data, query.isLoading, query.isFetching, query.error],
+  );
 }
 
 export function useCreateEmployee() {

@@ -19,7 +19,8 @@ import { getSimpleListLabels } from '@/lib/master-data/simple-lists';
 import { buildMonitoringAnalytics, recordInPeriod, type MonitoringFollowUp, type MonitoringPeriod } from '@/lib/followup-intelligence/monitoring';
 import { applyEmployeeScope } from '../scope';
 import type { ResolvedReportRequest } from '../scope';
-import { loadEmployeeOrgRefs, employeeMatchesSearch, type EmployeeOrgRef } from '../employee-org';
+import { loadEmployeeOrgRefs, employeeMatchesSearch, narrowToPopulation, type EmployeeOrgRef } from '../employee-org';
+import type { ReportRunnerContext } from '../registry';
 import type { ReportDataModeInfo, ReportRunnerResult } from '../types';
 
 const FOLLOW_UPS_SOURCE = 'followUps';
@@ -64,13 +65,18 @@ function lastDayKey(month: string): string {
 
 export async function runFollowUpsMonitoringReport(
   resolved: ResolvedReportRequest,
+  population?: ReportRunnerContext['population'],
 ): Promise<ReportRunnerResult<FollowUpsMonitoringRow>> {
-  const [records, employees, typeLabels] = await Promise.all([
+  const [records, allEmployees, typeLabels] = await Promise.all([
     getAll<FollowUp>(FOLLOW_UPS_SOURCE),
     loadEmployeeOrgRefs(),
     // §DYNAMIC-LABELS — configured category labels (one cached read).
     getSimpleListLabels('followUpTypes'),
   ]);
+  // §4E — the resolved population (lifecycle + eligibility) gates the
+  // employee list; the report stays org-wide by methodology — this
+  // only removes departed / non-assessed people from its population.
+  const employees = narrowToPopulation(allEmployees, population);
 
   // ── Employee scope (M0.5 parity with the other follow-ups reports) ──
   const scopedEmployees = applyEmployeeScope(

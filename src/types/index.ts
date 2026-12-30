@@ -1,6 +1,7 @@
 // src/types/index.ts
 
 import type { EmployeeStatus } from '@/lib/organization/employee-status';
+import type { AssessmentClassification } from '@/lib/organization/assessment-classification';
 
 export interface AuthUser {
   id: string;
@@ -54,6 +55,25 @@ export interface Employee {
    * reviewed step); nothing in M0.6-A deletes on deactivation.
    */
   status?: EmployeeStatus;
+  /**
+   * Assessment eligibility (explicit, never inferred from title /
+   * activity). OPTIONAL — legacy employees have no field and read as
+   * 'subject_to_assessment' (normalizeAssessmentClassification), so no
+   * migration is required. Only an explicit 'not_subject' removes a
+   * person from ordinary assessment reports.
+   */
+  assessmentClassification?: AssessmentClassification;
+  // ── M0.6-A addendum: archive/restore metadata written by
+  //    buildEmployeeArchivePatch / buildEmployeeRestorePatch. The
+  //    record keeps the PRESENT state's stamps; the full history lives
+  //    in the append-only employmentEvents ledger.
+  archivedAt?: string | null;
+  archivedBy?: string | null;
+  archiveReason?: string | null;
+  /** Lifecycle value immediately before archiving (context only). */
+  previousStatus?: EmployeeStatus;
+  restoredAt?: string | null;
+  restoredBy?: string | null;
 }
 
 export interface BiometricRecord {
